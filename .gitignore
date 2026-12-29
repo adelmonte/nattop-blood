@@ -1,0 +1,5 @@
+.blood/
+/nattop
+__pycache__/
+/out/
+/packaging/*.tar.*

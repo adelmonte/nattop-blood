@@ -1,0 +1,384 @@
+/// Network interfaces, and open TCP and UDP sockets with the processes that own them.
+namespace nattop
+
+@derive(Copy, Eq)
+pub enum IfKind { Wifi, Ethernet, Loopback, Vpn, Virtual }
+
+pub fn IfKind.label(k: IfKind) -> str {
+    match k {
+        .Wifi => "Wi-Fi",
+        .Ethernet => "Ethernet",
+        .Loopback => "Loopback",
+        .Vpn => "VPN/tunnel",
+        .Virtual => "Virtual",
+    }
+}
+
+pub struct Iface {
+    pub name: str
+    pub kind: IfKind = .Virtual
+    pub up: bool = false
+    pub rx_bps: f64 = 0.0
+    pub tx_bps: f64 = 0.0
+    pub rx_total: u64 = 0
+    pub tx_total: u64 = 0
+    pub errors: u64 = 0
+    pub drops: u64 = 0
+    /// IPv4 first; link-local IPv6 is left out.
+    pub addrs: Vec<str>
+    /// In Mb/s, 0 when there's none.
+    pub speed: u64 = 0
+    /// Quality in percent and level in dBm.
+    pub wifi: Option<(u64, i64)> = .None
+    seen: u64 = 0
+}
+
+pub struct Net {
+    pub ifaces: Vec<Iface>
+    fd: i32 = -1
+    at: u64 = 0
+    tick: u64 = 0
+}
+
+pub fn Net.empty() -> Net { Net { ifaces: [] } }
+
+pub fn Net.rx(n: Net) -> f64 {
+    let sum = 0.0
+    for i in n.ifaces {
+        if i.kind != .Loopback { sum += i.rx_bps }
+    }
+    sum
+}
+
+pub fn Net.tx(n: Net) -> f64 {
+    let sum = 0.0
+    for i in n.ifaces {
+        if i.kind != .Loopback { sum += i.tx_bps }
+    }
+    sum
+}
+
+priv fn iface_kind(name: str, mut other: Scratch) -> IfKind needs { C } {
+    let sys = "/sys/class/net/$name"
+    let ty = other.number("$sys/type") ?? 1
+    if ty == 772 {
+        .Loopback
+    } else if exists("$sys/wireless") || exists("$sys/phy80211") {
+        .Wifi
+    } else if ty == 65534 || name.starts_with("tun") || name.starts_with("wg") || name.starts_with("tailscale") {
+        .Vpn
+    } else if exists("$sys/device") {
+        .Ethernet
+    } else {
+        .Virtual
+    }
+}
+
+/// Takes in `/proc/net/dev`, and with `full` everything else that the Network tab shows.
+pub fn Net.sample(mut n: Net, full: bool, mut buf: Scratch, mut other: Scratch) needs { C } {
+    if n.fd < 0 { n.fd = open_read("/proc/net/dev") }
+    if !buf.reload(n.fd) { return }
+    let at = now()
+    let secs = if n.at == 0 { 0.0 } else { less(at, n.at).to_f64() / SECOND.to_f64() }
+    n.at = at
+    n.tick += 1
+    let b = buf.bytes()
+    let pos: u64 = 0
+    while pos < b.len() {
+        let line = next_line(b, mut pos)
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == line.len() { continue }
+        let name = lossy(std.bytes.trim_ascii(line[0..colon]))
+        let v: [u64; 12] = [0; 12]
+        let f = colon + 1
+        for i in 0..12 { v[i] = next_number(line, mut f) }
+        let i: u64 = 0
+        while i < n.ifaces.len() && n.ifaces[i].name != name { i += 1 }
+        let new = i == n.ifaces.len()
+        if new {
+            let kind = iface_kind(name, mut other)
+            n.ifaces.push(Iface { name, kind, addrs: [], rx_total: v[0], tx_total: v[8] })
+        }
+        n.ifaces[i].rx_bps = per_second(v[0], n.ifaces[i].rx_total, secs)
+        n.ifaces[i].tx_bps = per_second(v[8], n.ifaces[i].tx_total, secs)
+        n.ifaces[i].rx_total = v[0]
+        n.ifaces[i].tx_total = v[8]
+        n.ifaces[i].errors = v[2] + v[10]
+        n.ifaces[i].drops = v[3] + v[11]
+        n.ifaces[i].seen = n.tick
+        if full {
+            let sys = "/sys/class/net/${n.ifaces[i].name}"
+            let oper = other.line("$sys/operstate") ?? ""
+            n.ifaces[i].up = oper == "up" || (oper == "unknown" && n.ifaces[i].kind != .Ethernet)
+            let speed = other.number("$sys/speed") ?? 0
+            n.ifaces[i].speed = if speed < 1_000_000 { speed } else { 0 }
+            n.ifaces[i].wifi = .None
+        }
+    }
+    let tick = n.tick
+    n.ifaces.retain { x => x.seen == tick }
+    if !full { return }
+    if buf.load("/proc/net/wireless") { n.take_wireless(buf.bytes()) }
+    n.take_addresses()
+    // Physical first, then by name.
+    n.ifaces.sort_by { a, b =>
+        let ka = iface_order(a)
+        let kb = iface_order(b)
+        if ka == kb { a.name.cmp(b.name) } else { ka.cmp(kb) }
+    }
+}
+
+priv fn iface_order(i: Iface) -> u64 {
+    (if i.kind == .Loopback { 4 } else { 0 }) + (if i.kind == .Virtual { 2 } else { 0 }) + (if i.up { 0 } else { 1 })
+}
+
+priv fn Net.take_wireless(mut n: Net, b: [u8]) {
+    let pos: u64 = 0
+    while pos < b.len() {
+        let line = next_line(b, mut pos)
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == line.len() { continue }
+        let name = lossy(std.bytes.trim_ascii(line[0..colon]))
+        let f = colon + 1
+        skip_fields(line, mut f, 1)
+        let quality = next_number(line, mut f)
+        let level = next_signed(line, mut f)
+        for i in mut n.ifaces {
+            if i.name == name { i.wifi = .Some((std.num.min(quality * 100 / 70, 100), level)) }
+        }
+    }
+}
+
+priv fn Net.take_addresses(mut n: Net) needs { C } {
+    for i in mut n.ifaces { i.addrs.clear() }
+    let head: [u64; 1] = [0]
+    let _ = C.getifaddrs(mut head) catch { std.os.Errno { .. } => return }
+    // An entry holds the next one, its name, its flags and its address.
+    for v6 in [false, true] {
+        let at = head[0]
+        while at != 0 {
+            let e: [u8; 32] = [0; 32]
+            let _ = C.copy_from(mut e, at, 32)
+            at = std.bytes.load_u64_le(e, 0)
+            let addr = std.bytes.load_u64_le(e, 24)
+            if addr == 0 { continue }
+            let raw: [u8; 16] = [0; 16]
+            let _ = C.copy_from(mut raw, addr, 16)
+            let family = std.bytes.load_u16_le(raw, 0)
+            if family != (if v6 { 10 } else { 2 }) { continue }
+            let text = "${raw[4]}.${raw[5]}.${raw[6]}.${raw[7]}"
+            if v6 {
+                let _ = C.copy_from(mut raw, addr + 8, 16)
+                text = std.sys.Ipv6Addr.from_octets(raw).text()
+                if text.starts_with("fe80") { continue }
+            }
+            // Names have at most 15 letters and a NUL.
+            let name: [u8; 16] = [0; 16]
+            let _ = C.copy_from(mut name, std.bytes.load_u64_le(e, 8), 16)
+            let label = lossy(name[0..std.bytes.find_byte(name, 0, 16, 0)])
+            for i in mut n.ifaces {
+                if i.name == label { i.addrs.push(text.clone()) }
+            }
+        }
+    }
+    C.freeifaddrs(head[0])
+}
+
+pub struct Socket {
+    pub udp: bool = false
+    /// The address, `*` when it's any.
+    pub local: str
+    pub local_port: u64
+    pub remote: str
+    pub remote_port: u64
+    pub has_remote: bool = false
+    pub state: str
+    pub uid: u32 = 0
+    pub inode: u64 = 0
+    pub pid: i32 = 0
+    pub process: str = ""
+}
+
+pub fn Socket.listening(s: Socket) -> bool { s.state == "listening" || (s.udp && !s.has_remote) }
+
+pub fn address(ip: str, port: u64) -> str { "$ip:$port" }
+
+priv fn tcp_state(code: u64) -> str {
+    match code {
+        1 => "connected",
+        2 => "connecting",
+        3 => "accepting",
+        4 => "closing",
+        5 => "closing",
+        6 => "time-wait",
+        7 => "closed",
+        8 => "close-wait",
+        9 => "last-ack",
+        10 => "listening",
+        11 => "closing",
+        _ => "unknown",
+    }
+}
+
+priv fn hex(b: [u8]) -> u64 { std.num.parse_u64_radix(lossy(b), 16) ?? 0 }
+
+/// An address and port as the kernel prints them: words in the machine's byte order.
+pub fn parse_address(b: [u8]) -> (str, u64) {
+    let colon = std.bytes.find_byte(b, 0, b.len(), ':')
+    if colon == b.len() { return ("", 0) }
+    let port = hex(b[colon + 1..])
+    let o: [u8; 16] = [0; 16]
+    let words = std.num.min(colon / 8, 4)
+    let zero = true
+    for w in 0..words {
+        let v = hex(b[w * 8..w * 8 + 8])
+        for i in 0..4 { o[w * 4 + i] = ((v >> (i * 8)) & 255).to_u8() }
+        zero = zero && v == 0
+    }
+    if zero { return ("*", port) }
+    if words == 1 { return ("${o[0]}.${o[1]}.${o[2]}.${o[3]}", port) }
+    let mapped = o[10] == 0xff && o[11] == 0xff
+    for i in 0..10 { mapped = mapped && o[i] == 0 }
+    if mapped { return ("${o[12]}.${o[13]}.${o[14]}.${o[15]}", port) }
+    (std.sys.Ipv6Addr.from_octets(o).text(), port)
+}
+
+pub fn parse_sockets(b: [u8], udp: bool, mut out: Vec<Socket>) {
+    let pos: u64 = 0
+    let _ = next_line(b, mut pos)
+    while pos < b.len() {
+        let line = next_line(b, mut pos)
+        let f: u64 = 0
+        skip_fields(line, mut f, 1)
+        let (local, local_port) = parse_address(next_field(line, mut f))
+        let (remote, remote_port) = parse_address(next_field(line, mut f))
+        if local.is_empty() { continue }
+        let has_remote = remote_port != 0 || remote != "*"
+        let code = hex(next_field(line, mut f))
+        let state = if !udp { tcp_state(code) } else if has_remote { "connected" } else { "open" }
+        skip_fields(line, mut f, 3)
+        let uid = next_number(line, mut f).to_u32()
+        skip_fields(line, mut f, 1)
+        out.push(Socket { udp, local, local_port, remote, remote_port, has_remote, state, uid, inode: next_number(line, mut f) })
+    }
+}
+
+/// The usual names of ports, so that `:443` reads as https.
+pub fn service(port: u64) -> str {
+    match port {
+        20 => "ftp",
+        21 => "ftp",
+        22 => "ssh",
+        25 => "smtp",
+        465 => "smtp",
+        587 => "smtp",
+        53 => "dns",
+        67 => "dhcp",
+        68 => "dhcp",
+        80 => "http",
+        123 => "ntp",
+        143 => "imap",
+        993 => "imap",
+        443 => "https",
+        631 => "ipp",
+        853 => "dns-tls",
+        1900 => "ssdp",
+        3306 => "mysql",
+        5353 => "mdns",
+        5432 => "postgres",
+        6379 => "redis",
+        8080 => "http-alt",
+        41641 => "tailscale",
+        51820 => "wireguard",
+        _ => "",
+    }
+}
+
+pub struct Sockets {
+    pub list: Vec<Socket>
+    pub ready: bool = false
+    /// Some processes' open files can't be read, which takes root.
+    pub partial: bool = false
+    /// Which process has the socket with this inode, and the tick it was last seen in use.
+    owners: Map<u64, i32>
+    names: Map<i32, str>
+    /// Sockets whose owner wasn't found, and when to look again.
+    unowned: Map<u64, u64>
+    fds: [i32; 4] = [-1; 4]
+    tick: u64 = 0
+}
+
+pub fn Sockets.empty() -> Sockets { Sockets { list: [], owners: Map.new(), names: Map.new(), unowned: Map.new() } }
+
+/// Every process's open files are only gone through when a socket turns up that isn't known yet.
+pub fn Sockets.sample(mut s: Sockets, procs: Procs, mut buf: Scratch, mut dir: Vec<u8>) needs { C } {
+    s.tick += 1
+    s.ready = true
+    s.list.clear()
+    let files = ["tcp", "tcp6", "udp", "udp6"]
+    for i in 0..4 {
+        if s.fds[i] < 0 { s.fds[i] = open_read("/proc/net/${files[i]}") }
+        if buf.reload(s.fds[i]) { parse_sockets(buf.bytes(), i >= 2, mut s.list) }
+    }
+    let unknown = false
+    for x in s.list {
+        if x.inode == 0 || s.owners.contains(x.inode) { continue }
+        let again = s.unowned.get_cloned(x.inode) ?? 0
+        if again <= s.tick { unknown = true }
+    }
+    if unknown || s.tick % 60 == 0 { s.scan(procs, mut dir) }
+    for x in mut s.list {
+        if x.inode == 0 { continue }
+        if s.owners.get_cloned(x.inode) is .Some(pid) {
+            x.pid = pid
+            x.process = s.names.get_cloned(pid) ?? ""
+        } else if (s.unowned.get_cloned(x.inode) ?? 0) <= s.tick {
+            s.unowned.insert(x.inode, s.tick + 10)
+        }
+    }
+}
+
+priv fn Sockets.scan(mut s: Sockets, procs: Procs, mut dir: Vec<u8>) needs { C } {
+    s.owners.clear()
+    s.names.clear()
+    s.partial = false
+    if s.unowned.len() > 10000 { s.unowned.clear() }
+    for p in procs.list {
+        if p.kind != .Process || p.change == .Exiting { continue }
+        let fd = open_read("/proc/${p.pid}/fd")
+        if fd < 0 {
+            s.partial = true
+            continue
+        }
+        let mine = false
+        let ok = each_entry(fd, mut dir) { name =>
+            let target: [u8; 64] = [0; 64]
+            let n = C.readlinkat(fd, c_string(name), mut target) catch { std.os.Errno { .. } => 0 }
+            let t = target[0..n.to_u64()]
+            if t.starts_with(b"socket:[") {
+                let inode = leading_number(t[8..])
+                if !s.owners.contains(inode) {
+                    s.owners.insert(inode, p.pid)
+                    mine = true
+                }
+            }
+        }
+        if !ok { s.partial = true }
+        if mine { s.names.insert(p.pid, p.comm.clone()) }
+        close_fd(fd)
+    }
+}
+
+test "socket lines" {
+    let v: Vec<Socket> = []
+    parse_sockets(b"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:A197 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 788786 1 0 100 0 0 10 0\n", false, mut v)
+    assert v.len() == 1
+    assert address(v[0].local, v[0].local_port) == "127.0.0.1:41367"
+    assert !v[0].has_remote && v[0].state == "listening" && v[0].uid == 1000 && v[0].inode == 788786
+}
+
+test "ipv6 addresses" {
+    assert parse_address(b"00000000000000000000000001000000:0016") == ("::1", 22)
+    assert parse_address(b"0000000000000000FFFF00000100007F:0050") == ("127.0.0.1", 80)
+    assert parse_address(b"00000000000000000000000000000000:0050") == ("*", 80)
+}

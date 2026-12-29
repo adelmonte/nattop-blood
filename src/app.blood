@@ -1,0 +1,1545 @@
+/// What the program is showing, and what keys and clicks do to it. Drawing is in the view files.
+namespace nattop
+
+@derive(Copy, Eq)
+pub enum Tab { Processes, Disk, Network, Gpu, System }
+
+pub const TABS: [(Tab, str); 5] = [(.Processes, "Processes"), (.Disk, "Disk"), (.Network, "Network"), (.Gpu, "GPU"), (.System, "System")]
+
+pub fn Tab.index(t: Tab) -> u64 {
+    match t {
+        .Processes => 0,
+        .Disk => 1,
+        .Network => 2,
+        .Gpu => 3,
+        .System => 4,
+    }
+}
+
+pub fn Tab.context(t: Tab) -> Context {
+    match t {
+        .Network => .Network,
+        .System => .System,
+        _ => .Processes,
+    }
+}
+
+/// Which process table a tab shows.
+pub fn Tab.table(t: Tab) -> Option<u64> {
+    match t {
+        .Processes => .Some(0),
+        .Disk => .Some(1),
+        .Gpu => .Some(2),
+        _ => .None,
+    }
+}
+
+pub struct Table {
+    pub section: str
+    pub cols: Vec<Col>
+    pub sort: Col
+    pub descending: bool
+    pub tree: bool
+    pub active_only: bool
+    /// The selected pid, 0 for none, and which row that is.
+    pub sel: i32 = 0
+    pub at: u64 = 0
+    /// Until the first rates are known or a row is chosen, the first row is selected. From then on
+    /// the selection follows its process.
+    pub settled: bool = false
+    pub offset: u64 = 0
+    pub height: u64 = 10
+    pub collapsed: Set<i32>
+}
+
+@derive(Copy, Eq)
+pub enum NetSort { Process, Proto, Local, Remote, State }
+
+/// The columns of the connections, with their widths.
+pub const NET_COLUMNS: [(NetSort, str, u64); 5] = [(.Process, "Process", 22), (.Proto, "Proto", 6), (.Local, "Local", 28), (.Remote, "Remote", 34), (.State, "State", 12)]
+
+/// One visible row of a process table.
+pub struct Row {
+    pub i: u64
+    /// The branches of the tree in front of the command.
+    pub prefix: str = ""
+    pub collapsed: bool = false
+}
+
+/// The search or the filter.
+pub struct Finder {
+    pub on: bool = false
+    pub focus: bool = false
+    pub input: TextInput
+}
+
+/// What a click can land on.
+@derive(Copy, Eq)
+pub enum Target {
+    Nothing
+    Tab { i: u64 }
+    Panel { tab: Tab, sort: Option<Col> }
+    Header { col: Col }
+    NetHeader { col: NetSort }
+    Row { pid: i32 }
+    NetRow { i: u64 }
+    Run { action: Action }
+    Answer { yes: bool }
+    PaletteRow { i: u64 }
+    ListRow { i: u64 }
+    DetailsTab { i: u64 }
+    SearchBar
+    FilterBar
+}
+
+pub const DETAIL_TABS: [str; 5] = ["Overview", "Environment", "Open files", "Memory map", "Limits"]
+
+pub const IO_CHOICES: [(str, str, IoClass, u64); 6] = [
+    ("Automatic (follows nice)", "", .Auto, 0),
+    ("Normal, high (0)", "", .BestEffort, 0),
+    ("Normal (4)", "", .BestEffort, 4),
+    ("Normal, low (7)", "", .BestEffort, 7),
+    ("Idle", "only when the disk is free", .Idle, 0),
+    ("Realtime", "ahead of everything (root)", .Realtime, 4),
+]
+
+@derive(Copy, Eq)
+pub enum PopupKind { Nothing, Help, Palette, Menu, Confirm, Signal, Sort, Columns, IoPrio, User, Details }
+
+/// The window on top, of which there's at most one. Each kind uses its own few fields.
+pub struct Popup {
+    pub kind: PopupKind = .Nothing
+    /// The selected row of a list, or the open tab of the details.
+    pub sel: u64 = 0
+    pub scroll: u64 = 0
+    pub max: u64 = 0
+    pub pids: Vec<i32>
+    pub sig: i32 = 0
+    pub title: str = ""
+    pub message: str = ""
+    pub yes: bool = true
+    /// Digits typed so far of a signal's number.
+    pub typed: str = ""
+    pub masks: Masks = Masks {}
+    pub cols: Vec<(Col, bool)>
+    pub users: Vec<(Option<u32>, str)>
+    pub actions: Vec<Action>
+    /// Where a menu was opened with the mouse.
+    pub x: u64 = 0
+    pub y: u64 = 0
+    pub details: Details
+    pub input: TextInput
+}
+
+pub fn Popup.new(kind: PopupKind) -> Popup {
+    Popup { kind, pids: [], cols: [], users: [], actions: [], details: Details.empty(), input: TextInput.new("type to filter…") }
+}
+
+/// How many rows a list has; 0 for popups that aren't lists.
+pub fn Popup.rows(p: Popup) -> u64 {
+    match p.kind {
+        .Signal => SIGNALS.len(),
+        .Sort => p.cols.len(),
+        .Columns => p.cols.len(),
+        .IoPrio => IO_CHOICES.len(),
+        .User => p.users.len(),
+        .Menu => p.actions.len(),
+        _ => 0,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Level { Info, Ok, Warn, Error }
+
+pub struct Toast {
+    pub level: Level
+    pub text: str
+    at: u64
+}
+
+/// A TERM that's followed by KILL if it doesn't help.
+@derive(Copy)
+struct Escalation {
+    pid: i32
+    start: u64
+    at: u64
+}
+
+pub struct App {
+    pub cfg: Config
+    pub cfg_path: str
+    pub theme: Theme
+    pub keymap: Keymap
+    pub demo: bool = false
+    pub m: Machine
+    demo_time: u64 = 0
+    pub hist: History
+    pub loaded: bool = false
+    pub tab: Tab = .Processes
+    pub tables: Vec<Table>
+    /// The rows of the table on screen, or of the connections.
+    pub rows: Vec<Row>
+    pub net_rows: Vec<u64>
+    pub net_sort: NetSort = .Process
+    pub net_descending: bool = false
+    pub net_sel: u64 = 0
+    pub net_offset: u64 = 0
+    pub net_height: u64 = 10
+    pub sys_scroll: u64 = 0
+    pub sys_max: u64 = 0
+    pub search: Finder
+    pub filter: Finder
+    pub user_filter: Option<(u32, str)> = .None
+    pub tagged: Set<i32>
+    pub paused: bool = false
+    pub interval: f64 = 1.0
+    pub graphs: GraphMode
+    pub pixels: Pixels
+    pub popup: Popup
+    pub toasts: Vec<Toast>
+    pub note: str = ""
+    note_at: u64 = 0
+    pub mouse: Vec<(Rect, Target)>
+    click_at: u64 = 0
+    clicked: Target = .Nothing
+    pub quit: bool = false
+    last_signal: i32 = 15
+    escalations: Vec<Escalation>
+    wants: Wants = Wants {}
+    /// When to measure again.
+    pub next: u64 = 0
+    /// Escapes to send beside the screen.
+    pub out: std.bytes.Bytes
+    pub dirty: bool = true
+}
+
+const INTERVALS: [f64; 8] = [0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 5.0, 10.0]
+
+pub fn App.new(move cfg: Config, cfg_path: str, move m: Machine, demo: bool, warnings: Vec<str>, at: u64) -> App {
+    let told = warnings.clone()
+    let keymap = Keymap.build(cfg.keys, mut told)
+    let graphs = cfg.graphs
+    let tables: Vec<Table> = []
+    for t in cfg.tables {
+        let sort: Col = .Cpu
+        if column_named(t.sort) is .Some(c) { sort = c } else { told.push("[${t.section}] unknown sort column '${t.sort}'") }
+        tables.push(Table {
+            section: t.section.clone(),
+            cols: parse_columns(t.columns, t.section, mut told),
+            sort,
+            descending: t.descending,
+            tree: t.tree,
+            active_only: t.section == "gpu",
+            collapsed: Set.new(),
+        })
+    }
+    let a = App {
+        cfg_path: cfg_path.clone(),
+        theme: cfg.theme,
+        keymap,
+        demo,
+        m,
+        hist: History.new(),
+        tables,
+        rows: [],
+        net_rows: [],
+        search: Finder { input: TextInput.new("type to jump to a match · Enter keeps it · n/N next/prev") },
+        filter: Finder { input: TextInput.new("type to hide everything that doesn't match") },
+        tagged: Set.new(),
+        interval: std.f64.clamp(cfg.interval, 0.1, 60.0),
+        graphs,
+        pixels: Pixels.off(),
+        popup: Popup.new(.Nothing),
+        toasts: [],
+        mouse: [],
+        escalations: [],
+        out: std.bytes.Bytes.new(),
+        cfg,
+    }
+    for w in told { a.toast(.Warn, w, at) }
+    if demo { a.toast(.Info, "Demo mode: fake data, signals are not sent", at) }
+    a.wants = a.wanted()
+    a
+}
+
+pub fn App.toast(mut a: App, level: Level, text: str, at: u64) {
+    // The same thing again replaces the older one.
+    a.toasts.retain { x => x.text != text }
+    a.toasts.push(Toast { level, text: text.clone(), at })
+    if a.toasts.len() > 4 { let _ = try a.toasts.remove(0) }
+}
+
+pub fn App.say(mut a: App, text: str) needs { C } {
+    a.note = text.clone()
+    a.note_at = now()
+}
+
+const NOTE_TIME: u64 = 6 * SECOND
+
+priv fn Toast.ends(t: Toast) -> u64 { t.at + (if t.level == .Error { 8 * SECOND } else { 4 * SECOND }) }
+
+/// Takes down what has been up long enough.
+pub fn App.expire(mut a: App, at: u64) {
+    let before = a.toasts.len()
+    a.toasts.retain { t => at < t.ends() }
+    if a.toasts.len() != before { a.dirty = true }
+    if !a.note.is_empty() && at >= a.note_at + NOTE_TIME {
+        a.note = ""
+        a.dirty = true
+    }
+}
+
+/// When something has to happen next, if nothing is typed until then.
+pub fn App.wake_at(a: App) -> u64 {
+    let t: u64 = std.u64.MAX
+    if !a.paused || !a.loaded { t = a.next }
+    for x in a.toasts { t = std.num.min(t, x.ends()) }
+    if !a.note.is_empty() { t = std.num.min(t, a.note_at + NOTE_TIME) }
+    if !a.paused {
+        for e in a.escalations { t = std.num.min(t, e.at) }
+    }
+    t
+}
+
+/// Whether it's time to measure.
+pub fn App.due(a: App, at: u64) -> bool {
+    if a.paused && a.loaded { return false }
+    for e in a.escalations {
+        if at >= e.at { return true }
+    }
+    at >= a.next
+}
+
+pub fn App.cores(a: App) -> u64 { std.num.max(a.m.cpu.cores.len(), 1) }
+
+/// CPU use on the scale that's set: of the whole machine, or of one core.
+pub fn App.cpu_pct(a: App, p: Proc) -> f64 { if a.cfg.normalize_cpu { p.cpu_pct / a.cores().to_f64() } else { p.cpu_pct } }
+
+// ---------------------------------------------------------------- measuring
+
+priv fn Col.is_io(c: Col) -> bool { c is .IoRead | .IoWrite | .IoRate | .IoReadTotal | .IoWriteTotal }
+
+/// What has to be measured for what's on screen.
+priv fn App.wanted(a: App) -> Wants {
+    let w = Wants {
+        kernel: !a.cfg.hide_kernel_threads,
+        threads: !a.cfg.hide_threads,
+        sockets: a.tab == .Network,
+        net: a.tab == .Network,
+        system: a.tab == .System,
+        gpu: a.tab == .Gpu,
+        io: a.tab == .Disk,
+        highlight: a.cfg.highlight,
+    }
+    if a.popup.kind == .Details && !a.popup.pids.is_empty() { w.pid = a.popup.pids[0] }
+    if a.tab.table() is .Some(t) {
+        for c in a.tables[t].cols { w = w.with_column(c) }
+        w = w.with_column(a.tables[t].sort)
+    }
+    w
+}
+
+priv fn Wants.with_column(w: Wants, c: Col) -> Wants {
+    Wants { io: w.io || c.is_io(), ioprio: w.ioprio || c is .IoPriority, gpu: w.gpu || c is .Gpu | .GpuMem, ..w }
+}
+
+/// Measures again soon when something is shown that wasn't measured before.
+priv fn App.sync_wants(mut a: App) needs { C } {
+    let w = a.wanted()
+    let o = a.wants
+    a.wants = w
+    if a.paused && a.loaded { return }
+    if a.demo {
+        // The made-up time moves on with every change, as it always did.
+        if w.sockets != o.sockets || w.gpu != o.gpu || w.threads != o.threads { a.next = 0 }
+        return
+    }
+    if (w.kernel && !o.kernel) || (w.threads && !o.threads) || (w.sockets && !o.sockets) || (w.net && !o.net)
+        || (w.system && !o.system) || (w.gpu && !o.gpu) || (w.io && !o.io) || (w.ioprio && !o.ioprio) || (w.pid != 0 && w.pid != o.pid) {
+        a.sample(true)
+    }
+}
+
+/// Measures everything that's wanted. `soon` asks for another round right after, for the rates.
+pub fn App.sample(mut a: App, soon: bool) needs { C } {
+    if a.demo {
+        a.m.demo_sample(a.demo_time)
+        a.demo_time += 1
+    } else {
+        a.m.sample(a.wants)
+    }
+    let at = now()
+    a.next = at + (if soon && !a.demo { 250 * MILLI } else { (a.interval * SECOND.to_f64()).to_u64() })
+    a.escalate(at)
+    a.hist.add(a.m)
+    a.loaded = true
+    a.dirty = true
+    if !a.tagged.is_empty() {
+        let gone: Vec<i32> = []
+        for pid in a.tagged.items_view() {
+            if a.m.procs.slot(pid) is .None { gone.push(pid) }
+        }
+        for pid in gone { let _ = a.tagged.remove(pid) }
+    }
+    a.refresh()
+    if a.tab.table() is .Some(t) {
+        if !soon || a.demo { a.tables[t].settled = true }
+    }
+}
+
+/// Sends KILL to processes that are still there some time after TERM.
+priv fn App.escalate(mut a: App, at: u64) needs { C } {
+    let i: u64 = 0
+    while i < a.escalations.len() {
+        let e = a.escalations[i]
+        if at < e.at {
+            i += 1
+            continue
+        }
+        let _ = try a.escalations.remove(i)
+        let .Some(s) = a.m.procs.slot(e.pid) else { continue }
+        if a.m.procs.list[s].start != e.start || a.m.procs.list[s].state == 'Z' || a.m.procs.list[s].change == .Exiting { continue }
+        let who = a.describe([e.pid])
+        try {
+            send_signal(e.pid, SIGKILL)?
+            a.toast(.Warn, "$who ignored TERM for $ESCALATE_SECS s; sent KILL", at)
+        } catch {
+            Refused { message } => a.toast(.Error, "KILL $who: $message", at),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- rows
+
+priv fn active(t: u64, p: Proc) -> bool {
+    match t {
+        1 => (p.io_rate() ?? 0.0) > 0.0,
+        2 => p.gpu_mem > 0 || (p.gpu_pct ?? 0.0) > 0.0,
+        _ => p.cpu_pct > 0.0 || p.state == 'R' || p.state == 'D',
+    }
+}
+
+priv fn matches(p: Proc, q: str) -> bool {
+    std.text.lower("${p.pid} ${p.user} ${p.comm} ${p.argv0} ${p.args}").contains(q)
+}
+
+priv fn App.visible(a: App, t: u64, p: Proc, q: str) -> bool {
+    if (p.kind == .Kernel && a.cfg.hide_kernel_threads) || (p.kind == .Thread && a.cfg.hide_threads) { return false }
+    if a.user_filter is .Some(u) {
+        if p.uid != u.0 { return false }
+    }
+    if a.tables[t].active_only && !active(t, p) { return false }
+    q.is_empty() || matches(p, q)
+}
+
+pub fn Finder.query(f: Finder) -> str { if f.on { std.text.lower(f.input.value()) } else { "" } }
+
+/// Works out the rows on screen again, and where the selection is among them.
+pub fn App.refresh(mut a: App) {
+    if a.tab == .Network { a.refresh_net() }
+    let .Some(t) = a.tab.table() else { return }
+    let q = a.filter.query()
+    let shown: Vec<u64> = []
+    for i in 0..a.m.procs.list.len() {
+        if a.visible(t, a.m.procs.list[i], q) { shown.push(i) }
+    }
+    sort_rows(mut shown, a.m.procs.list, a.tables[t].sort, a.tables[t].descending)
+    let rows = if a.tables[t].tree { tree_rows(shown, a.m.procs.list, a.tables[t].collapsed) } else { flat_rows(shown) }
+    a.rows = move rows
+    a.fix_selection(t)
+}
+
+priv fn flat_rows(shown: Vec<u64>) -> Vec<Row> {
+    let out: Vec<Row> = Vec.with_capacity(shown.len())
+    for i in shown { out.push(Row { i }) }
+    out
+}
+
+/// Every process under its parent, as far as that's shown.
+priv fn tree_rows(shown: Vec<u64>, procs: Vec<Proc>, collapsed: Set<i32>) -> Vec<Row> {
+    let children: Map<i32, Vec<u64>> = Map.new()
+    let present: Set<i32> = Set.new()
+    for i in shown { let _ = present.insert(procs[i].pid) }
+    // Still to be put out: a row, its branch, and what its children's branches start with.
+    let todo: Vec<(u64, str, str)> = []
+    for i in shown {
+        if procs[i].ppid != procs[i].pid && present.contains(procs[i].ppid) { children.push_entry(procs[i].ppid, i) } else { todo.push((i, "", "")) }
+    }
+    todo.reverse()
+    let out: Vec<Row> = []
+    // A process can't be its own ancestor, but pids read at different moments can say so.
+    while !todo.is_empty() && out.len() < shown.len() {
+        let top = todo.pop() ?? (0, "", "")
+        let pid = procs[top.0].pid
+        let kids = children.get_cloned(pid) ?? []
+        let shut = !kids.is_empty() && collapsed.contains(pid)
+        out.push(Row { i: top.0, prefix: top.1.clone(), collapsed: shut })
+        if shut { continue }
+        for k in 0..kids.len() {
+            // The last one goes in first, to come out last.
+            let last = k == 0
+            let kid = kids[kids.len() - 1 - k]
+            let lead = top.2.clone()
+            let branch = "$lead${if last { "└─ " } else { "├─ " }}"
+            todo.push((kid, branch, "$lead${if last { "   " } else { "│  " }}"))
+        }
+    }
+    out
+}
+
+priv fn App.fix_selection(mut a: App, t: u64) {
+    if a.rows.is_empty() {
+        a.tables[t].sel = 0
+        return
+    }
+    if !a.tables[t].settled {
+        a.select(t, 0)
+        return
+    }
+    for i in 0..a.rows.len() {
+        if a.m.procs.list[a.rows[i].i].pid == a.tables[t].sel {
+            a.tables[t].at = i
+            return
+        }
+    }
+    // The selected process is gone, so the selection stays where it was.
+    a.select(t, a.tables[t].at)
+}
+
+priv fn App.select(mut a: App, t: u64, i: u64) {
+    if a.rows.is_empty() { return }
+    let at = std.num.min(i, a.rows.len() - 1)
+    a.tables[t].at = at
+    a.tables[t].sel = a.m.procs.list[a.rows[at].i].pid
+}
+
+pub fn Socket.text(s: Socket) -> str {
+    let remote = if s.has_remote { address(s.remote, s.remote_port) } else { "" }
+    std.text.lower("${s.process} ${s.pid} ${if s.udp { "udp" } else { "tcp" }} ${address(s.local, s.local_port)} $remote ${s.state}")
+}
+
+priv fn padded(n: u64, w: u64) -> str {
+    let s = "$n"
+    "${std.text.repeat("0", less(w, s.len()))}$s"
+}
+
+priv fn App.refresh_net(mut a: App) {
+    let q = a.filter.query()
+    let keys: Vec<(str, u64, u64)> = []
+    for i in 0..a.m.sockets.list.len() {
+        let s = a.m.sockets.list[i].clone()
+        if !q.is_empty() && !s.text().contains(q) { continue }
+        let key = match a.net_sort {
+            // Sockets whose owner isn't known come after the others.
+            .Process => if s.pid > 0 { "${std.text.lower(s.process)}${padded(s.pid.to_u64(), 10)}" } else { "~${padded(s.uid.to_u64(), 10)}" },
+            .Proto => "${if s.udp { "udp" } else { "tcp" }}${s.local_port}",
+            .Local => "${padded(s.local_port, 5)}${s.local}",
+            .Remote => if s.has_remote { address(s.remote, s.remote_port) } else { "~" },
+            .State => s.state.clone(),
+        }
+        keys.push((key, s.inode, i))
+    }
+    keys.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else if x.1 != y.1 { x.1.cmp(y.1) } else { x.2.cmp(y.2) } }
+    a.net_rows.clear()
+    for k in keys { a.net_rows.push(k.2) }
+    if a.net_descending { a.net_rows.reverse() }
+    a.net_sel = std.num.min(a.net_sel, less(a.net_rows.len(), 1))
+}
+
+/// Where the selected process is in the list.
+pub fn App.selected(a: App) -> Option<u64> {
+    let .Some(t) = a.tab.table() else { return .None }
+    if a.tables[t].sel == 0 { return .None }
+    a.m.procs.slot(a.tables[t].sel)
+}
+
+priv fn App.move_by(mut a: App, d: i64) {
+    if a.tab.table() is .Some(t) {
+        a.tables[t].settled = true
+        a.select(t, moved(a.tables[t].at, d, less(a.rows.len(), 1)))
+    } else if a.tab == .Network {
+        a.net_sel = moved(a.net_sel, d, less(a.net_rows.len(), 1))
+    } else {
+        a.sys_scroll = moved(a.sys_scroll, d, a.sys_max)
+    }
+}
+
+priv fn App.page(a: App) -> i64 {
+    if a.tab.table() is .Some(t) { return std.num.max(a.tables[t].height, 2).to_i64() - 1 }
+    if a.tab == .Network { std.num.max(a.net_height, 2).to_i64() - 1 } else { 10 }
+}
+
+/// The tagged processes, or else the selected one.
+priv fn App.targets(a: App) -> Vec<i32> {
+    let v: Vec<i32> = []
+    for pid in a.tagged.items_view() { v.push(pid) }
+    if v.is_empty() {
+        if a.selected() is .Some(i) { v.push(a.m.procs.list[i].pid) }
+    }
+    v.sort()
+    v
+}
+
+pub fn App.describe(a: App, pids: Vec<i32>) -> str {
+    if pids.len() != 1 { return "${pids.len()} processes" }
+    if a.m.procs.slot(pids[0]) is .Some(i) { "${a.m.procs.list[i].name()} (${pids[0]})" } else { "process ${pids[0]}" }
+}
+
+// ---------------------------------------------------------------- search
+
+priv fn App.search_from(mut a: App, start: u64, forward: bool) needs { C } {
+    let q = a.search.query()
+    if q.is_empty() || a.tab == .System { return }
+    let table = a.tab.table()
+    let n = if table is .Some(_) { a.rows.len() } else { a.net_rows.len() }
+    for k in 0..n {
+        let i = if forward { (start + k) % n } else { (start + n - k) % n }
+        if table is .Some(t) {
+            if matches(a.m.procs.list[a.rows[i].i], q) {
+                a.tables[t].settled = true
+                a.select(t, i)
+                return
+            }
+        } else if a.m.sockets.list[a.net_rows[i]].text().contains(q) {
+            a.net_sel = i
+            return
+        }
+    }
+    a.say("No match for “$q”")
+}
+
+priv fn App.row_at(a: App) -> u64 { if a.tab.table() is .Some(t) { a.tables[t].at } else { a.net_sel } }
+
+// ---------------------------------------------------------------- keys
+
+pub fn App.on_input(mut a: App, e: Input) needs { C } {
+    a.dirty = true
+    match e {
+        .Press(k) => a.on_key(k),
+        .Mouse { kind, x, y } => if a.cfg.mouse { a.on_mouse(kind, x, y) },
+        .Paste(text) => {
+            let line = text[..std.bytes.find_byte2(std.bytes.of_str(text), 0, text.len(), '\n', '\r')].clone()
+            if a.popup.kind == .Palette {
+                a.popup.input.insert(line)
+                a.popup.sel = 0
+            } else if a.popup.kind == .Nothing && a.filter.focus {
+                a.filter.input.insert(line)
+                a.refresh()
+            } else if a.popup.kind == .Nothing && a.search.focus {
+                a.search.input.insert(line)
+                a.search_from(a.row_at(), true)
+            }
+        },
+    }
+    a.sync_wants()
+}
+
+priv fn App.on_key(mut a: App, k: Key) needs { C } {
+    if a.popup.kind != .Nothing {
+        a.popup_key(k)
+    } else if a.search.focus {
+        a.finder_key(k, true)
+    } else if a.filter.focus {
+        a.finder_key(k, false)
+    } else if k.code == K_ESC {
+        if a.search.on || a.filter.on || a.user_filter is .Some(_) {
+            a.close_finders()
+            a.user_filter = .None
+            a.refresh()
+        } else if !a.tagged.is_empty() {
+            a.tagged.clear()
+        } else {
+            a.toasts.clear()
+        }
+    } else if a.keymap.action(k, a.tab.context()) is .Some(x) {
+        a.run(x)
+    }
+}
+
+priv fn Finder.close(mut f: Finder) {
+    f.on = false
+    f.focus = false
+    f.input = TextInput.new(f.input.placeholder)
+}
+
+priv fn App.close_finders(mut a: App) {
+    a.search.close()
+    a.filter.close()
+}
+
+priv fn App.finder_key(mut a: App, k: Key, search: bool) needs { C } {
+    let typed = if search { a.search.input.key(k) } else { a.filter.input.key(k) }
+    match typed {
+        .Submit => {
+            if search {
+                a.search.focus = false
+                if a.search.input.is_empty() { a.search.close() }
+            } else {
+                a.filter.focus = false
+                if a.filter.input.is_empty() { a.filter.close() }
+            }
+        },
+        .Cancel => if search { a.search.close() } else { a.filter.close() },
+        .Changed => if search { a.search_from(a.row_at(), true) },
+        _ => {
+            // The arrows keep moving the selection while typing.
+            for x in [Action.Up, Action.Down, Action.PageUp, Action.PageDown] {
+                if a.keymap.has(x, k) {
+                    a.run(x)
+                    break
+                }
+            }
+        },
+    }
+    if !search { a.refresh() }
+}
+
+/// The actions in the palette that match what was typed, the best first.
+pub fn App.palette_rows(a: App) -> Vec<Action> {
+    let q = a.popup.input.value()
+    let scored: Vec<(u64, u64)> = []
+    for i in 0..a.popup.actions.len() {
+        if fuzzy_score(q, a.action_label(a.popup.actions[i])) is .Some(s) { scored.push((s, i)) }
+    }
+    scored.sort_by { x, y => if x.0 == y.0 { x.1.cmp(y.1) } else { x.0.cmp(y.0) } }
+    let out: Vec<Action> = []
+    for s in scored { out.push(a.popup.actions[s.1]) }
+    out
+}
+
+priv fn App.close_popup(mut a: App) { a.popup = Popup.new(.Nothing) }
+
+priv fn App.palette_key(mut a: App, k: Key) needs { C } {
+    let rows = a.palette_rows()
+    let n = std.num.max(rows.len(), 1)
+    let ctrl = k.mods & CTRL != 0
+    if k.code == K_DOWN || k.code == K_TAB || (ctrl && k.code == 'n') {
+        a.popup.sel = (a.popup.sel + 1) % n
+        return
+    }
+    if k.code == K_UP || k.code == K_BACKTAB || (ctrl && k.code == 'p') {
+        a.popup.sel = (a.popup.sel + n - 1) % n
+        return
+    }
+    match a.popup.input.key(k) {
+        .Submit => {
+            let chosen = rows.get_cloned(a.popup.sel)
+            a.close_popup()
+            if chosen is .Some(x) { a.run(x) }
+        },
+        .Cancel => a.close_popup(),
+        .Changed => a.popup.sel = 0,
+        _ => {},
+    }
+}
+
+/// Moves through a list of `n` rows. False when the key means something else.
+priv fn list_key(mut sel: u64, n: u64, k: Key) -> bool {
+    match k.code {
+        K_DOWN => sel = (sel + 1) % n,
+        'j' => sel = (sel + 1) % n,
+        K_TAB => sel = (sel + 1) % n,
+        K_UP => sel = (sel + n - 1) % n,
+        'k' => sel = (sel + n - 1) % n,
+        K_BACKTAB => sel = (sel + n - 1) % n,
+        K_HOME => sel = 0,
+        'g' => sel = 0,
+        K_END => sel = n - 1,
+        'G' => sel = n - 1,
+        _ => return false,
+    }
+    true
+}
+
+priv fn scroll_key(mut at: u64, max: u64, k: Key) {
+    match k.code {
+        K_DOWN => at = moved(at, 1, max),
+        'j' => at = moved(at, 1, max),
+        K_UP => at = moved(at, -1, max),
+        'k' => at = moved(at, -1, max),
+        K_PGDN => at = moved(at, 10, max),
+        ' ' => at = moved(at, 10, max),
+        K_PGUP => at = moved(at, -10, max),
+        K_HOME => at = 0,
+        'g' => at = 0,
+        K_END => at = max,
+        'G' => at = max,
+        _ => {},
+    }
+}
+
+priv fn App.popup_key(mut a: App, k: Key) needs { C } {
+    let kind = a.popup.kind
+    if kind == .Palette {
+        a.palette_key(k)
+        return
+    }
+    let enter = k.code == K_ENTER
+    if k.code == K_ESC || k.code == 'q' {
+        a.close_popup()
+        return
+    }
+    let n = a.popup.rows()
+    if n > 0 && list_key(mut a.popup.sel, n, k) { return }
+    match kind {
+        .Help => if enter || k.code == '?' { a.close_popup() } else { scroll_key(mut a.popup.scroll, a.popup.max, k) },
+        .Confirm => a.confirm_key(k),
+        .Signal => a.signal_key(k),
+        .Columns => a.columns_key(k),
+        .Details => a.details_key(k),
+        .Menu => {
+            if enter || k.code == ' ' {
+                a.pick()
+                return
+            }
+            for x in a.popup.actions.clone() {
+                if a.keymap.has(x, k) {
+                    a.run(x)
+                    return
+                }
+            }
+        },
+        _ => if enter { a.pick() },
+    }
+}
+
+/// Takes the selected row of a list.
+priv fn App.pick(mut a: App) needs { C } {
+    let sel = a.popup.sel
+    let kind = a.popup.kind
+    let pids = a.popup.pids.clone()
+    match kind {
+        .Menu => {
+            let x = a.popup.actions[sel]
+            a.run(x)
+        },
+        .Signal => a.confirm_signal(pids, SIGNALS[sel].0),
+        .Sort => {
+            let c = a.popup.cols[sel].0
+            a.close_popup()
+            if a.tab.table() is .Some(t) { a.set_sort(t, c) }
+        },
+        .IoPrio => {
+            a.close_popup()
+            a.set_io_priority(pids, sel)
+        },
+        .User => {
+            let u = a.popup.users[sel].clone()
+            a.close_popup()
+            a.user_filter = if u.0 is .Some(uid) { .Some((uid, u.1.clone())) } else { .None }
+            a.refresh()
+        },
+        .Columns => a.columns_key(Key { code: K_ENTER }),
+        _ => {},
+    }
+}
+
+priv fn App.confirm_key(mut a: App, k: Key) needs { C } {
+    match k.code {
+        'n' => a.close_popup(),
+        'y' => a.answer(true),
+        K_ENTER => a.answer(a.popup.yes),
+        K_LEFT => a.popup.yes = !a.popup.yes,
+        K_RIGHT => a.popup.yes = !a.popup.yes,
+        K_TAB => a.popup.yes = !a.popup.yes,
+        K_BACKTAB => a.popup.yes = !a.popup.yes,
+        'h' => a.popup.yes = !a.popup.yes,
+        'l' => a.popup.yes = !a.popup.yes,
+        _ => {},
+    }
+}
+
+priv fn App.answer(mut a: App, yes: bool) needs { C } {
+    let pids = a.popup.pids.clone()
+    let sig = a.popup.sig
+    a.close_popup()
+    if yes { a.send(pids, sig) }
+}
+
+priv fn App.signal_key(mut a: App, k: Key) needs { C } {
+    if k.code == K_ENTER { a.pick() }
+    if k.code == K_BACKSPACE && !a.popup.typed.is_empty() { a.popup.typed = a.popup.typed[..a.popup.typed.len() - 1].clone() }
+    // A number picks its signal, as in `kill -9`. When another digit could follow it waits (1 → 15).
+    if k.code < '0' || k.code > '9' { return }
+    a.popup.typed.push("${k.code - '0'}")
+    let num = (std.num.parse_u64(a.popup.typed) ?? 0).to_i32()
+    for i in 0..SIGNALS.len() {
+        if SIGNALS[i].0 != num { continue }
+        a.popup.sel = i
+        if num * 10 > 31 { a.pick() }
+        return
+    }
+    if num * 10 > 31 { a.popup.typed = "" }
+}
+
+priv fn App.toggle_column(mut a: App, i: u64) {
+    if !(a.popup.cols[i].0 is .Command) { a.popup.cols[i].1 = !a.popup.cols[i].1 }
+}
+
+priv fn App.columns_key(mut a: App, k: Key) needs { C } {
+    let sel = a.popup.sel
+    let last = a.popup.cols.len() - 1
+    if k.code == ' ' || k.code == K_ENTER { a.toggle_column(sel) }
+    if k.code == K_ENTER {
+        let cols: Vec<Col> = []
+        for c in a.popup.cols {
+            if c.1 { cols.push(c.0) }
+        }
+        a.close_popup()
+        a.set_columns(cols)
+    }
+    // The command stays at the end.
+    let to = if k.code == 'J' && sel + 1 < last { sel + 1 } else if k.code == 'K' && sel > 0 && sel < last { sel - 1 } else { sel }
+    if to != sel {
+        let c = a.popup.cols[sel]
+        a.popup.cols[sel] = a.popup.cols[to]
+        a.popup.cols[to] = c
+        a.popup.sel = to
+    }
+}
+
+priv fn App.details_key(mut a: App, k: Key) needs { C } {
+    let n = DETAIL_TABS.len()
+    let tab = a.popup.sel
+    match k.code {
+        K_ENTER => {
+            a.close_popup()
+            return
+        },
+        K_TAB => tab = (tab + 1) % n,
+        K_RIGHT => tab = (tab + 1) % n,
+        'l' => tab = (tab + 1) % n,
+        K_BACKTAB => tab = (tab + n - 1) % n,
+        K_LEFT => tab = (tab + n - 1) % n,
+        'h' => tab = (tab + n - 1) % n,
+        'r' => if !a.demo { a.popup.details = read_details(a.popup.pids[0], mut a.m.buf) },
+        'x' => {
+            a.open_signals(a.popup.pids.clone())
+            return
+        },
+        _ => {
+            if k.code >= '1' && k.code <= '5' { tab = (k.code - '1').to_u64() } else { scroll_key(mut a.popup.scroll, a.popup.max, k) }
+        },
+    }
+    if tab != a.popup.sel {
+        a.popup.sel = tab
+        a.popup.scroll = 0
+    }
+}
+
+// ---------------------------------------------------------------- mouse
+
+/// What was drawn last at this cell.
+priv fn App.hit(a: App, x: u64, y: u64) -> Option<(Rect, Target)> {
+    let i = a.mouse.len()
+    while i > 0 {
+        i -= 1
+        if a.mouse[i].0.holds(x, y) { return .Some(a.mouse[i]) }
+    }
+    .None
+}
+
+/// Makes a rect clickable.
+pub fn App.area(mut a: App, r: Rect, t: Target) {
+    if r.w > 0 && r.h > 0 { a.mouse.push((r, t)) }
+}
+
+priv fn App.on_mouse(mut a: App, kind: MouseKind, x: u64, y: u64) needs { C } {
+    let hit = a.hit(x, y)
+    match kind {
+        .WheelDown => a.wheel(1),
+        .WheelUp => a.wheel(-1),
+        .Left => {
+            let .Some(h) = hit else {
+                // A click beside a popup closes it.
+                a.close_popup()
+                return
+            }
+            let at = now()
+            let double = h.1 == a.clicked && at < a.click_at + 400 * MILLI
+            a.clicked = h.1
+            a.click_at = at
+            a.click(h.1, double, x - h.0.x)
+        },
+        .Right => {
+            if a.popup.kind != .Nothing { return }
+            let .Some(h) = hit else { return }
+            if h.1 is .Row(_) {
+                a.click(h.1, false, 0)
+                a.open_menu(x, y)
+            }
+        },
+    }
+}
+
+priv fn App.wheel(mut a: App, d: i64) {
+    match a.popup.kind {
+        .Nothing => a.move_by(d * 3),
+        .Help => a.popup.scroll = moved(a.popup.scroll, d * 3, a.popup.max),
+        .Details => a.popup.scroll = moved(a.popup.scroll, d * 3, a.popup.max),
+        _ => {
+            let n = a.popup.rows()
+            if n > 0 { a.popup.sel = moved(a.popup.sel, d, n - 1) }
+        },
+    }
+}
+
+priv fn App.click(mut a: App, t: Target, double: bool, x: u64) needs { C } {
+    match t {
+        .Nothing => {},
+        .Tab(i) => a.set_tab(TABS[i].0),
+        .Panel { tab, sort } => {
+            a.set_tab(tab)
+            if sort is .Some(c) {
+                a.tables[0].sort = c
+                a.tables[0].descending = true
+                a.refresh()
+            }
+        },
+        .Header(c) => {
+            if a.tab.table() is .Some(i) {
+                a.set_sort(i, c)
+                a.say("${c.title()}: ${c.about()}")
+            }
+        },
+        .NetHeader(c) => {
+            a.net_descending = c == a.net_sort && !a.net_descending
+            a.net_sort = c
+            a.refresh_net()
+        },
+        .Row(pid) => {
+            a.search.focus = false
+            a.filter.focus = false
+            if a.tab.table() is .Some(i) {
+                a.tables[i].sel = pid
+                a.tables[i].settled = true
+                a.fix_selection(i)
+            }
+            if double {
+                a.clicked = .Nothing
+                a.run(.Details)
+            }
+        },
+        .NetRow(i) => {
+            a.search.focus = false
+            a.filter.focus = false
+            a.net_sel = i
+            if double {
+                a.clicked = .Nothing
+                a.run(.Details)
+            }
+        },
+        .Run(x) => if a.popup.kind == .Nothing { a.run(x) },
+        .Answer(yes) => a.answer(yes),
+        .PaletteRow(i) => {
+            let rows = a.palette_rows()
+            if i < rows.len() { a.run(rows[i]) }
+        },
+        .ListRow(i) => {
+            a.popup.sel = i
+            // Columns are switched on and off with a click, and a double click counts once. Other
+            // lists take what's clicked.
+            if a.popup.kind != .Columns { a.pick() } else if !double { a.toggle_column(i) }
+        },
+        .DetailsTab(i) => {
+            a.popup.sel = i
+            a.popup.scroll = 0
+        },
+        .SearchBar => {
+            a.search.input.click(less(x, 2))
+            a.search.focus = true
+        },
+        .FilterBar => {
+            a.filter.input.click(less(x, 2))
+            a.filter.focus = true
+        },
+    }
+}
+
+// ---------------------------------------------------------------- actions
+
+pub fn App.set_tab(mut a: App, t: Tab) needs { C } {
+    a.tab = t
+    a.search.close()
+    a.refresh()
+    a.sync_wants()
+}
+
+priv fn App.save(mut a: App, table: str, key: str, value: str) needs { C } {
+    if a.demo { return }
+    save_setting(a.cfg_path, table, key, value) catch {
+        TomlError { message } => a.toast(.Warn, "Couldn't save setting: $message", now()),
+    }
+}
+
+priv fn App.set_sort(mut a: App, t: u64, c: Col) needs { C } {
+    a.tables[t].descending = if a.tables[t].sort == c { !a.tables[t].descending } else { c.biggest_first() }
+    a.tables[t].sort = c
+    let section = a.tables[t].section.clone()
+    a.save(section, "sort", "\"${c.key()}\"")
+    a.save(section, "descending", "${a.tables[t].descending}")
+    a.refresh()
+}
+
+priv fn App.set_columns(mut a: App, cols: Vec<Col>) needs { C } {
+    let .Some(t) = a.tab.table() else { return }
+    let names: Vec<str> = []
+    for c in cols { names.push(c.key()) }
+    let ignored: Vec<str> = []
+    a.tables[t].cols = parse_columns(names, "", mut ignored)
+    let list = "["
+    for i in 0..a.tables[t].cols.len() {
+        if i > 0 { list.push(", ") }
+        list.push("\"${a.tables[t].cols[i].key()}\"")
+    }
+    list.push("]")
+    let section = a.tables[t].section.clone()
+    a.save(section, "columns", list)
+}
+
+priv fn App.open_menu(mut a: App, x: u64, y: u64) {
+    if a.selected() is .None { return }
+    a.popup = Popup.new(.Menu)
+    a.popup.actions = [.Details, .Signal, .Kill, .NiceDown, .NiceUp, .IoPriority, .Tag, .TagChildren, .Yank]
+    a.popup.x = x
+    a.popup.y = y
+}
+
+/// What an action does right now.
+pub fn App.action_label(a: App, x: Action) -> str {
+    if x == .Pause && a.paused { return "Resume updates" }
+    if x == .Tag {
+        if a.selected() is .Some(i) {
+            if a.tagged.contains(a.m.procs.list[i].pid) { return "Untag" }
+        }
+    }
+    x.about()
+}
+
+/// One word for the footer.
+pub fn App.short_label(a: App, x: Action) -> str {
+    match x {
+        .SortNext => "sort",
+        .NiceDown => "nice−",
+        .NiceUp => "nice+",
+        .Details => if a.tab == .Network { "go to process" } else { "details" },
+        .Pause => if a.paused { "resume" } else { "pause" },
+        _ => x.name().replace("_", " "),
+    }
+}
+
+priv fn App.toggle(mut a: App, key: str) needs { C } {
+    let on = false
+    match key {
+        "hide_kernel_threads" => {
+            on = !a.cfg.hide_kernel_threads
+            a.cfg.hide_kernel_threads = on
+            a.say(if on { "Kernel threads hidden" } else { "Showing kernel threads" })
+        },
+        "hide_threads" => {
+            on = !a.cfg.hide_threads
+            a.cfg.hide_threads = on
+            a.say(if on { "Threads hidden" } else { "Showing threads" })
+        },
+        _ => {
+            on = !a.cfg.full_path
+            a.cfg.full_path = on
+            a.say(if on { "Showing program paths" } else { "Program paths hidden" })
+        },
+    }
+    a.save("display", key, "$on")
+    a.refresh()
+    if a.demo { a.next = 0 }
+}
+
+priv fn App.step_sort(mut a: App, forward: bool) needs { C } {
+    if a.tab.table() is .Some(t) {
+        let n = a.tables[t].cols.len()
+        let i: u64 = 0
+        while i + 1 < n && a.tables[t].cols[i] != a.tables[t].sort { i += 1 }
+        let c = a.tables[t].cols[(i + (if forward { 1 } else { n - 1 })) % n]
+        // As if another column had been chosen before, so that this one gets its usual order.
+        a.tables[t].descending = !c.biggest_first()
+        a.tables[t].sort = c
+        a.set_sort(t, c)
+        a.say("Sorted by ${c.title()}: ${c.about()}")
+    } else if a.tab == .Network {
+        let n = NET_COLUMNS.len()
+        let i: u64 = 0
+        while NET_COLUMNS[i].0 != a.net_sort { i += 1 }
+        let c = NET_COLUMNS[(i + (if forward { 1 } else { n - 1 })) % n]
+        a.net_sort = c.0
+        a.net_descending = false
+        a.refresh_net()
+        a.say("Sorted by ${c.1}")
+    }
+}
+
+priv fn App.has_children(a: App, pid: i32) -> bool {
+    for p in a.m.procs.list {
+        if p.ppid == pid { return true }
+    }
+    false
+}
+
+priv fn App.fold(mut a: App, x: Action) needs { C } {
+    let .Some(t) = a.tab.table() else { return }
+    if !a.tables[t].tree {
+        a.say("Collapsing works in tree view (t)")
+        return
+    }
+    let pid = a.tables[t].sel
+    if x == .ToggleAll {
+        if a.tables[t].collapsed.is_empty() {
+            for i in 0..a.rows.len() {
+                let top = a.m.procs.list[a.rows[i].i].pid
+                if a.rows[i].prefix.is_empty() && a.has_children(top) { let _ = a.tables[t].collapsed.insert(top) }
+            }
+        } else {
+            a.tables[t].collapsed.clear()
+        }
+    } else if x == .Expand {
+        let _ = a.tables[t].collapsed.remove(pid)
+    } else if a.has_children(pid) && !a.tables[t].collapsed.contains(pid) {
+        let _ = a.tables[t].collapsed.insert(pid)
+    } else if a.selected() is .Some(i) {
+        // Already collapsed, or without children: go to the parent, as in a file tree.
+        let parent = a.m.procs.list[i].ppid
+        for r in a.rows {
+            if a.m.procs.list[r.i].pid == parent { a.tables[t].sel = parent }
+        }
+    }
+    a.refresh()
+}
+
+priv fn App.renice(mut a: App, d: i64) needs { C } {
+    let pids = a.targets()
+    if pids.is_empty() { return }
+    let wrong = ""
+    let last: i64 = 0
+    for pid in pids {
+        let .Some(i) = a.m.procs.slot(pid) else { continue }
+        last = std.num.clamp(a.m.procs.list[i].nice + d, -20, 19)
+        if a.demo { continue }
+        set_nice(pid, last) catch { Refused { message } => if wrong.is_empty() { wrong = message.clone() } }
+    }
+    let who = a.describe(pids)
+    if wrong.is_empty() {
+        a.say("$who: nice $last")
+    } else if d < 0 && wrong.starts_with("permission") {
+        a.toast(.Error, "Can't raise priority of $who: only root can lower nice values", now())
+    } else {
+        a.toast(.Error, "Nice $who: $wrong", now())
+    }
+    a.next = 0
+}
+
+pub fn App.run(mut a: App, x: Action) needs { C } {
+    a.close_popup()
+    let table = a.tab.table()
+    match x {
+        .Quit => a.quit = true,
+        .Help => a.popup = Popup.new(.Help),
+        .Palette => {
+            a.popup = Popup.new(.Palette)
+            for r in ACTIONS {
+                if r.0.available(a.tab.context()) && !(r.0 is .Palette | .Up | .Down) { a.popup.actions.push(r.0) }
+            }
+        },
+        .NextTab => a.set_tab(TABS[(a.tab.index() + 1) % 5].0),
+        .PrevTab => a.set_tab(TABS[(a.tab.index() + 4) % 5].0),
+        .TabProcesses => a.set_tab(.Processes),
+        .TabDisk => a.set_tab(.Disk),
+        .TabNetwork => a.set_tab(.Network),
+        .TabGpu => a.set_tab(.Gpu),
+        .TabSystem => a.set_tab(.System),
+        .Up => a.move_by(-1),
+        .Down => a.move_by(1),
+        .PageUp => a.move_by(-a.page()),
+        .PageDown => a.move_by(a.page()),
+        .Top => a.move_by(-1_000_000),
+        .Bottom => a.move_by(1_000_000),
+        .Graphs => {
+            a.graphs = match a.graphs {
+                .Full => GraphMode.Compact,
+                .Compact => GraphMode.Off,
+                .Off => GraphMode.Full,
+            }
+            a.save("general", "graphs", "\"${a.graphs.key()}\"")
+        },
+        .Pause => {
+            a.paused = !a.paused
+            a.say(if a.paused { "Paused: the display is frozen (z to resume)" } else { "Resumed" })
+        },
+        .Faster => a.step_interval(false),
+        .Slower => a.step_interval(true),
+        .Search => {
+            a.search.on = true
+            a.search.focus = true
+        },
+        .Filter => {
+            a.filter.on = true
+            a.filter.focus = true
+        },
+        .NextMatch => a.next_match(true),
+        .PrevMatch => a.next_match(false),
+        .Sort => {
+            let .Some(t) = table else { return }
+            a.popup = Popup.new(.Sort)
+            for c in a.tables[t].cols { a.popup.cols.push((c, true)) }
+            for c in COLUMNS {
+                if !a.tables[t].cols.contains(c.0) { a.popup.cols.push((c.0, false)) }
+            }
+            for i in 0..a.popup.cols.len() {
+                if a.popup.cols[i].0 == a.tables[t].sort { a.popup.sel = i }
+            }
+        },
+        .SortNext => a.step_sort(true),
+        .SortPrev => a.step_sort(false),
+        .Reverse => {
+            if table is .Some(t) {
+                a.tables[t].descending = !a.tables[t].descending
+                let section = a.tables[t].section.clone()
+                a.save(section, "descending", "${a.tables[t].descending}")
+            } else {
+                a.net_descending = !a.net_descending
+            }
+            a.refresh()
+        },
+        .Tree => {
+            let .Some(t) = table else { return }
+            let on = !a.tables[t].tree
+            a.tables[t].tree = on
+            a.say(if on { "Tree view: children under their parent (h/l collapse/expand)" } else { "List view" })
+            let section = a.tables[t].section.clone()
+            a.save(section, "tree", "$on")
+            a.refresh()
+        },
+        .Collapse => a.fold(x),
+        .Expand => a.fold(x),
+        .ToggleAll => a.fold(x),
+        .Columns => {
+            let .Some(t) = table else { return }
+            a.popup = Popup.new(.Columns)
+            for c in a.tables[t].cols {
+                if !(c is .Command) { a.popup.cols.push((c, true)) }
+            }
+            for c in COLUMNS {
+                if !a.tables[t].cols.contains(c.0) { a.popup.cols.push((c.0, false)) }
+            }
+            a.popup.cols.push((.Command, true))
+        },
+        .UserFilter => a.open_users(),
+        .ActiveOnly => {
+            let .Some(t) = table else { return }
+            let on = !a.tables[t].active_only
+            a.tables[t].active_only = on
+            a.say(if !on { "Showing all processes" } else { match t {
+                1 => "Only processes doing disk I/O",
+                2 => "Only processes using the GPU",
+                _ => "Only processes using CPU",
+            } })
+            a.refresh()
+        },
+        .KernelThreads => a.toggle("hide_kernel_threads"),
+        .Threads => a.toggle("hide_threads"),
+        .FullPath => a.toggle("full_path"),
+        .Details => {
+            if a.tab == .Network {
+                a.go_to_owner()
+                return
+            }
+            let .Some(i) = a.selected() else { return }
+            let pid = a.m.procs.list[i].pid
+            a.popup = Popup.new(.Details)
+            a.popup.pids = [pid]
+            if !a.demo { a.popup.details = read_details(pid, mut a.m.buf) }
+        },
+        .Menu => a.open_menu(0, 0),
+        .Tag => {
+            let .Some(t) = table else { return }
+            let pid = a.tables[t].sel
+            if pid == 0 { return }
+            if !a.tagged.remove(pid) { let _ = a.tagged.insert(pid) }
+            a.move_by(1)
+        },
+        .TagChildren => {
+            let .Some(i) = a.selected() else { return }
+            let todo: Vec<i32> = [a.m.procs.list[i].pid]
+            while !todo.is_empty() {
+                let pid = todo.pop() ?? 0
+                if !a.tagged.insert(pid) && todo.len() > a.m.procs.list.len() { break }
+                for p in a.m.procs.list {
+                    if p.ppid == pid && !a.tagged.contains(p.pid) { todo.push(p.pid) }
+                }
+            }
+            a.say("${a.tagged.len()} tagged")
+        },
+        .UntagAll => a.tagged.clear(),
+        .Signal => {
+            let pids = a.targets()
+            if !pids.is_empty() { a.open_signals(pids) }
+        },
+        .Kill => {
+            let pids = a.targets()
+            if !pids.is_empty() { a.confirm_signal(pids, SIGKILL) }
+        },
+        .NiceUp => a.renice(1),
+        .NiceDown => a.renice(-1),
+        .IoPriority => {
+            let pids = a.targets()
+            if pids.is_empty() { return }
+            a.popup = Popup.new(.IoPrio)
+            a.popup.sel = 2
+            a.popup.pids = move pids
+        },
+        .Yank => {
+            let .Some(i) = a.selected() else { return }
+            let text = a.m.procs.list[i].command_line()
+            a.out.push_str("\u{1b}]52;c;")
+            a.out.push_str(std.enc.base64_str(std.bytes.of_str(text), .Standard))
+            a.out.push_byte(7)
+            a.say("Command line copied")
+        },
+    }
+}
+
+/// The whole command line, or the name when there's none.
+pub fn Proc.command_line(p: Proc) -> str {
+    if p.argv0.is_empty() && p.args.is_empty() { p.comm.clone() } else if p.args.is_empty() { p.argv0.clone() } else { "${p.argv0} ${p.args}" }
+}
+
+/// The nearest step in that direction. An interval from the config may lie between two of them.
+priv fn next_interval(v: f64, slower: bool) -> f64 {
+    let best = v
+    for x in INTERVALS {
+        if slower && x > v + 0.000001 { return x }
+        if !slower && x < v - 0.000001 { best = x }
+    }
+    best
+}
+
+priv fn App.step_interval(mut a: App, slower: bool) needs { C } {
+    a.interval = next_interval(a.interval, slower)
+    a.next = std.num.min(a.next, now() + (a.interval * SECOND.to_f64()).to_u64())
+    a.say("Refreshing every ${a.interval}s")
+    a.save("general", "interval", "${std.text.fmt_f64_fixed_ties_even(a.interval, if a.interval * 4.0 % 2.0 == 1.0 { 2 } else { 1 })}")
+}
+
+priv fn App.next_match(mut a: App, forward: bool) needs { C } {
+    if !a.search.on {
+        a.say("Press / to search first")
+        return
+    }
+    let n = std.num.max(if a.tab.table() is .Some(_) { a.rows.len() } else { a.net_rows.len() }, 1)
+    a.search_from((a.row_at() + (if forward { 1 } else { n - 1 })) % n, forward)
+}
+
+priv fn App.open_users(mut a: App) {
+    let users: Vec<(Option<u32>, str)> = []
+    for p in a.m.procs.list {
+        if p.kind == .Kernel { continue }
+        let known = false
+        for u in users { known = known || u.0 == .Some(p.uid) }
+        if !known { users.push((.Some(p.uid), p.user.clone())) }
+    }
+    users.sort_by { x, y => x.1.cmp(y.1) }
+    a.popup = Popup.new(.User)
+    a.popup.users.push((.None, "Everyone"))
+    for u in users {
+        if a.user_filter is .Some(f) {
+            if u.0 == .Some(f.0) { a.popup.sel = a.popup.users.len() }
+        }
+        a.popup.users.push(u.clone())
+    }
+}
+
+priv fn App.go_to_owner(mut a: App) needs { C } {
+    if a.net_sel >= a.net_rows.len() { return }
+    let pid = a.m.sockets.list[a.net_rows[a.net_sel]].pid
+    if pid == 0 {
+        a.say(if a.m.sockets.partial { "Owner unknown: it belongs to another user (run as root to see it)" } else { "No process owns this socket any more" })
+        return
+    }
+    a.filter.close()
+    a.user_filter = .None
+    a.tables[0].active_only = false
+    a.tables[0].sel = pid
+    a.tables[0].settled = true
+    a.set_tab(.Processes)
+}
+
+priv fn App.open_signals(mut a: App, pids: Vec<i32>) needs { C } {
+    a.popup = Popup.new(.Signal)
+    a.popup.pids = pids.clone()
+    for i in 0..SIGNALS.len() {
+        if SIGNALS[i].0 == a.last_signal { a.popup.sel = i }
+    }
+    if pids.len() == 1 && !a.demo { a.popup.masks = read_masks(pids[0], mut a.m.buf) }
+}
+
+priv fn App.confirm_signal(mut a: App, pids: Vec<i32>, sig: i32) needs { C } {
+    a.last_signal = sig
+    a.close_popup()
+    if !a.cfg.confirm_signals {
+        a.send(pids, sig)
+        return
+    }
+    let name = signal_name(sig)
+    let about = ""
+    for s in SIGNALS {
+        if s.0 == sig { about = s.2.clone() }
+    }
+    a.popup = Popup.new(.Confirm)
+    a.popup.title = "Send $name"
+    a.popup.message = "Send $name to ${a.describe(pids)}? $about."
+    a.popup.pids = pids.clone()
+    a.popup.sig = sig
+}
+
+priv fn App.send(mut a: App, pids: Vec<i32>, sig: i32) needs { C } {
+    let name = signal_name(sig)
+    let who = a.describe(pids)
+    let wrong: Vec<str> = []
+    let at = now()
+    for pid in pids {
+        if a.demo { break }
+        try {
+            send_signal(pid, if sig == ESCALATE { SIGTERM } else { sig })?
+            if sig == ESCALATE && a.m.procs.slot(pid) is .Some(i) {
+                a.escalations.push(Escalation { pid, start: a.m.procs.list[i].start, at: at + ESCALATE_SECS * SECOND })
+            }
+        } catch {
+            Refused { message } => wrong.push("$pid: $message"),
+        }
+    }
+    if wrong.is_empty() {
+        a.toast(.Ok, "Sent $name to $who", at)
+        a.tagged.clear()
+    } else {
+        a.toast(.Error, "$name failed for ${std.text.join(wrong, ", ")}", at)
+    }
+    a.next = 0
+}
+
+priv fn App.set_io_priority(mut a: App, pids: Vec<i32>, choice: u64) needs { C } {
+    let c = IO_CHOICES[choice]
+    let who = a.describe(pids)
+    let wrong = ""
+    for pid in pids {
+        if a.demo { break }
+        set_ioprio(pid, c.2, c.3) catch { Refused { message } => if wrong.is_empty() { wrong = message.clone() } }
+    }
+    if wrong.is_empty() {
+        a.toast(.Ok, "$who: I/O priority ${std.text.lower(c.0)}", now())
+    } else {
+        a.toast(.Error, "I/O priority for $who: $wrong", now())
+    }
+    a.next = 0
+}
+
+test "refresh steps" {
+    assert next_interval(1.0, true) == 1.5 && next_interval(1.0, false) == 0.5
+    assert next_interval(60.0, false) == 10.0 && next_interval(60.0, true) == 60.0
+    assert next_interval(0.7, true) == 1.0 && next_interval(0.25, false) == 0.25
+}

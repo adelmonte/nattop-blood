@@ -1,0 +1,436 @@
+/// The screen as a grid of cells: styles, drawing, and sending only what changed to the terminal.
+namespace nattop
+
+/// Colours: 0 is the terminal's own, then the 16 named ones, the 256 indexed ones, and RGB.
+pub const RESET: u32 = 0
+pub const NAMED: u32 = 0x100
+pub const INDEXED: u32 = 0x200
+pub const RGB: u32 = 0x1000000
+/// Leaves whatever colour is already in the cell.
+pub const KEEP: u32 = 0xffffffff
+
+pub const BLACK: u32 = 0x100
+pub const RED: u32 = 0x101
+pub const GREEN: u32 = 0x102
+pub const YELLOW: u32 = 0x103
+pub const BLUE: u32 = 0x104
+pub const MAGENTA: u32 = 0x105
+pub const CYAN: u32 = 0x106
+pub const GRAY: u32 = 0x107
+pub const DARK_GRAY: u32 = 0x108
+
+pub const ELLIPSIS: u32 = 0x2026
+pub const LINE_H: u32 = 0x2500
+pub const LINE_V: u32 = 0x2502
+pub const CORNER_L: u32 = 0x2570
+pub const CORNER_R: u32 = 0x256f
+
+pub const BOLD: u32 = 1
+pub const FAINT: u32 = 2
+pub const ITALIC: u32 = 4
+pub const UNDERLINE: u32 = 8
+pub const REVERSE: u32 = 16
+
+@derive(Copy, Eq)
+pub struct Style {
+    pub fg: u32 = KEEP
+    pub bg: u32 = KEEP
+    pub attr: u32 = 0
+}
+
+pub fn Style.with(s: Style, attr: u32) -> Style { Style { attr: s.attr | attr, ..s } }
+
+/// `s` with everything that `over` sets on top of it.
+pub fn Style.patch(s: Style, over: Style) -> Style {
+    Style {
+        fg: if over.fg == KEEP { s.fg } else { over.fg },
+        bg: if over.bg == KEEP { s.bg } else { over.bg },
+        attr: s.attr | over.attr,
+    }
+}
+
+pub fn fg(color: u32) -> Style { Style { fg: color } }
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: u64 = 0
+    pub y: u64 = 0
+    pub w: u64 = 0
+    pub h: u64 = 0
+}
+
+pub fn Rect.right(r: Rect) -> u64 { r.x + r.w }
+pub fn Rect.bottom(r: Rect) -> u64 { r.y + r.h }
+pub fn Rect.holds(r: Rect, x: u64, y: u64) -> bool { x >= r.x && x < r.right() && y >= r.y && y < r.bottom() }
+/// One line of `r`, counted from its top.
+pub fn Rect.row(r: Rect, i: u64) -> Rect { Rect { x: r.x, y: r.y + i, w: r.w, h: 1 } }
+/// `r` without a border of one cell.
+pub fn Rect.inner(r: Rect) -> Rect {
+    Rect { x: r.x + 1, y: r.y + 1, w: less(r.w, 2), h: less(r.h, 2) }
+}
+pub fn Rect.pad_x(r: Rect, n: u64) -> Rect { Rect { x: r.x + n, w: less(r.w, 2 * n), ..r } }
+/// `r` without its first `n` lines.
+pub fn Rect.below(r: Rect, n: u64) -> Rect {
+    let k = std.num.min(n, r.h)
+    Rect { y: r.y + k, h: r.h - k, ..r }
+}
+
+/// `a - b`, or 0.
+pub fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// `v` moved by `d` and kept within `0..=max`.
+pub fn moved(v: u64, d: i64, max: u64) -> u64 {
+    let n = v.to_i64() + d
+    if n < 0 { 0 } else { std.num.min(n.to_u64(), max) }
+}
+
+/// `ch` is 0 in the second cell of a wide character.
+@derive(Copy, Eq)
+pub struct Cell {
+    pub ch: u32 = ' '
+    pub fg: u32 = RESET
+    pub bg: u32 = RESET
+    pub attr: u32 = 0
+}
+
+pub struct Grid {
+    pub w: u64
+    pub h: u64
+    pub cells: Vec<Cell>
+    /// Where to show the cursor, if anywhere.
+    pub cursor: Option<(u64, u64)> = .None
+}
+
+pub fn Grid.new(w: u64, h: u64) -> Grid { Grid { w, h, cells: Vec.filled(w * h, Cell {}) } }
+
+pub fn Grid.area(g: Grid) -> Rect { Rect { w: g.w, h: g.h } }
+
+pub fn Grid.reset(mut g: Grid) {
+    for c in mut g.cells { c = Cell {} }
+    g.cursor = .None
+}
+
+pub fn Grid.clear(mut g: Grid, r: Rect) {
+    for y in r.y..std.num.min(r.bottom(), g.h) {
+        for x in r.x..std.num.min(r.right(), g.w) { g.cells[y * g.w + x] = Cell {} }
+    }
+}
+
+/// Cells a character takes: 0 for control and combining characters.
+pub fn char_width(c: std.text.Char) -> u64 {
+    if c >= 0x20 && c < 0x7f { return 1 }
+    if c < 0xa0 { 0 } else { std.text.char_width(c) }
+}
+
+pub fn width(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += char_width(c) }
+    n
+}
+
+/// `s` cut to `max` cells, ending in `…` when anything was cut.
+pub fn truncate(s: str, max: u64) -> str {
+    if width(s) <= max { return s.clone() }
+    let out = ""
+    let w: u64 = 0
+    for c in s.chars() {
+        let cw = char_width(c)
+        if w + cw + 1 > max { break }
+        let _ = std.text.push_scalar(mut out, c)
+        w += cw
+    }
+    out.push("…")
+    out
+}
+
+pub fn pad_end(s: str, w: u64) -> str {
+    let out = s.clone()
+    for _ in 0..less(w, width(s)) { out.push(" ") }
+    out
+}
+
+pub fn pad_start(s: str, w: u64) -> str {
+    let out = std.text.repeat(" ", less(w, width(s)))
+    out.push(s)
+    out
+}
+
+pub fn Grid.paint(mut g: Grid, r: Rect, s: Style) {
+    for y in r.y..std.num.min(r.bottom(), g.h) {
+        for x in r.x..std.num.min(r.right(), g.w) { put_cell(mut g.cells[y * g.w + x], ' ', s) }
+    }
+}
+
+priv fn put_cell(mut c: Cell, ch: u32, s: Style) {
+    c.ch = ch
+    if s.fg != KEEP { c.fg = s.fg }
+    if s.bg != KEEP { c.bg = s.bg }
+    c.attr |= s.attr
+}
+
+pub fn Grid.set(mut g: Grid, x: u64, y: u64, ch: u32, s: Style) {
+    if x < g.w && y < g.h { put_cell(mut g.cells[y * g.w + x], ch, s) }
+}
+
+/// Draws `text` from `x`, stopping before `end`, and returns the cell after it.
+pub fn Grid.text(mut g: Grid, x: u64, y: u64, end: u64, text: str, s: Style) -> u64 {
+    if y >= g.h { return x }
+    let stop = std.num.min(end, g.w)
+    let at = x
+    let row = y * g.w
+    for c in text.chars() {
+        let cw = char_width(c)
+        if cw == 0 { continue }
+        if at + cw > stop { break }
+        put_cell(mut g.cells[row + at], c, s)
+        if cw == 2 { put_cell(mut g.cells[row + at + 1], 0, s) }
+        at += cw
+    }
+    at
+}
+
+pub fn Grid.fill_text(mut g: Grid, x: u64, y: u64, end: u64, ch: u32, n: u64, s: Style) {
+    for i in x..std.num.min(x + n, end) { g.set(i, y, ch, s) }
+}
+
+/// Writes pieces of a line one after another; the piece that doesn't fit ends in `…`.
+@derive(Copy)
+pub struct Pen {
+    pub x: u64
+    pub y: u64
+    pub end: u64
+    pub full: bool = false
+    /// Replaces the style of every piece, keeping only bold when `keep_bold` is set.
+    pub forced: Style = Style {}
+    pub force: bool = false
+    pub keep_bold: bool = false
+}
+
+pub fn pen(r: Rect) -> Pen { Pen { x: r.x, y: r.y, end: r.right(), full: r.w == 0 } }
+
+pub fn Pen.put(mut p: Pen, mut g: Grid, text: str, s: Style) {
+    if p.full { return }
+    let st = s
+    if p.force {
+        st = p.forced
+        if p.keep_bold { st.attr |= s.attr & BOLD }
+    }
+    // Command lines can be very long, so this only looks at as much as there's room for.
+    let last = p.x
+    let at = p.x
+    for c in text.chars() {
+        at += char_width(c)
+        if at > p.end { break }
+        if at < p.end { last = at }
+    }
+    if at <= p.end {
+        p.x = g.text(p.x, p.y, p.end, text, st)
+        p.full = p.x >= p.end
+        return
+    }
+    let _ = g.text(p.x, p.y, last, text, st)
+    g.set(last, p.y, ELLIPSIS, st)
+    p.x = p.end
+    p.full = true
+}
+
+pub fn Pen.space(mut p: Pen, mut g: Grid, n: u64, s: Style) {
+    if n > 0 && !p.full { p.put(mut g, std.text.repeat(" ", n), s) }
+}
+
+/// A piece of text, for lines that are built before it's known where they go.
+pub struct Span {
+    pub text: str
+    pub style: Style = Style {}
+}
+
+pub fn span(move text: str, style: Style) -> Span { Span { text, style } }
+
+pub fn line_width(l: Vec<Span>) -> u64 {
+    let n: u64 = 0
+    for s in l { n += width(s.text) }
+    n
+}
+
+pub fn Grid.line(mut g: Grid, r: Rect, l: Vec<Span>) {
+    let p = pen(r)
+    for s in l { p.put(mut g, s.text, s.style) }
+}
+
+/// `lines` from the one at `skip`, as many as fit in `r`.
+pub fn Grid.lines(mut g: Grid, r: Rect, lines: Vec<Vec<Span>>, skip: u64) {
+    for i in 0..std.num.min(r.h, less(lines.len(), skip)) { g.line(r.row(i), lines[skip + i]) }
+}
+
+pub fn Grid.frame(mut g: Grid, r: Rect, s: Style) {
+    if r.w < 2 || r.h < 2 { return }
+    let right = r.right() - 1
+    let bottom = r.bottom() - 1
+    for x in r.x + 1..right {
+        g.set(x, r.y, LINE_H, s)
+        g.set(x, bottom, LINE_H, s)
+    }
+    for y in r.y + 1..bottom {
+        g.set(r.x, y, LINE_V, s)
+        g.set(right, y, LINE_V, s)
+    }
+    g.set(r.x, r.y, 0x256d, s)
+    g.set(right, r.y, 0x256e, s)
+    g.set(r.x, bottom, CORNER_L, s)
+    g.set(right, bottom, CORNER_R, s)
+}
+
+priv fn push_color(mut out: std.bytes.Bytes, c: u32, background: bool) {
+    if c == RESET { return }
+    out.push_str(if background { ";48;" } else { ";38;" })
+    if c >= RGB {
+        out.push_str("2;")
+        out.push_u64(((c >> 16) & 255).to_u64())
+        out.push_byte(';')
+        out.push_u64(((c >> 8) & 255).to_u64())
+        out.push_byte(';')
+    } else {
+        out.push_str("5;")
+    }
+    out.push_u64((c & 255).to_u64())
+}
+
+priv fn push_style(mut out: std.bytes.Bytes, c: Cell) {
+    out.push_str("\u{1b}[0")
+    if c.attr & BOLD != 0 { out.push_str(";1") }
+    if c.attr & FAINT != 0 { out.push_str(";2") }
+    if c.attr & ITALIC != 0 { out.push_str(";3") }
+    if c.attr & UNDERLINE != 0 { out.push_str(";4") }
+    if c.attr & REVERSE != 0 { out.push_str(";7") }
+    push_color(mut out, c.fg, false)
+    push_color(mut out, c.bg, true)
+    out.push_byte('m')
+}
+
+pub fn push_goto(mut out: std.bytes.Bytes, x: u64, y: u64) {
+    out.push_str("\u{1b}[")
+    out.push_u64(y + 1)
+    out.push_byte(';')
+    out.push_u64(x + 1)
+    out.push_byte('H')
+}
+
+/// The escapes that turn the screen `old` into `new`.
+pub fn push_changes(mut out: std.bytes.Bytes, old: Grid, new: Grid) {
+    let style = Cell {}
+    let styled = false
+    for y in 0..new.h {
+        let next: u64 = std.u64.MAX
+        for x in 0..new.w {
+            let i = y * new.w + x
+            let c = new.cells[i]
+            if c == old.cells[i] || c.ch == 0 { continue }
+            if next != x { push_goto(mut out, x, y) }
+            if !styled || c.fg != style.fg || c.bg != style.bg || c.attr != style.attr {
+                push_style(mut out, c)
+                style = c
+                styled = true
+            }
+            let _ = out.push_scalar(c.ch)
+            next = if x + 1 < new.w && new.cells[i + 1].ch == 0 { x + 2 } else { x + 1 }
+        }
+    }
+    if styled { out.push_str("\u{1b}[0m") }
+}
+
+/// A rect of at most `w` × `h` in the middle of `area`.
+pub fn centered(area: Rect, w: u64, h: u64) -> Rect {
+    let cw = std.num.min(w, area.w)
+    let ch = std.num.min(h, area.h)
+    Rect { x: area.x + (area.w - cw + 1) / 2, y: area.y + (area.h - ch + 1) / 2, w: cw, h: ch }
+}
+
+/// Where parts of `total` cells end when they're shared out by weight.
+pub fn shares(total: u64, weights: Vec<u64>) -> Vec<u64> {
+    let sum: u64 = 0
+    for w in weights { sum += w }
+    let out: Vec<u64> = []
+    let so_far: u64 = 0
+    for w in weights {
+        so_far += w
+        out.push((total * so_far * 2 + sum) / (sum * 2))
+    }
+    out
+}
+
+/// Word-wraps `text` to `w` cells. Never returns an empty list.
+pub fn wrap(text: str, w: u64) -> Vec<str> {
+    let max = std.num.max(w, 1)
+    let lines: Vec<str> = []
+    let cur = ""
+    for word in text.split(" ") {
+        let need = if cur.is_empty() { width(word) } else { width(cur) + 1 + width(word) }
+        if need > max && !cur.is_empty() { lines.push(std.mem.replace(mut cur, "")) }
+        if !cur.is_empty() { cur.push(" ") }
+        cur.push(word)
+        // A single word longer than the line is split.
+        while width(cur) > max {
+            let head: u64 = 0
+            let n: u64 = 0
+            for c in cur.chars() {
+                if n + char_width(c) > max { break }
+                n += char_width(c)
+                head += utf8_len(c)
+            }
+            if head == 0 { break }
+            lines.push(cur[..head].clone())
+            cur = cur[head..].clone()
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() { lines.push(move cur) }
+    lines
+}
+
+pub fn utf8_len(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
+
+/// The grid as plain text, for tests.
+pub fn Grid.dump(g: Grid) -> str {
+    let out = ""
+    for y in 0..g.h {
+        for x in 0..g.w {
+            let c = g.cells[y * g.w + x].ch
+            if c != 0 { let _ = std.text.push_scalar(mut out, c) }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+test "text is cut with an ellipsis" {
+    assert truncate("hello", 5) == "hello"
+    assert truncate("hello!", 5) == "hell…"
+    let g = Grid.new(8, 1)
+    let p = pen(Rect { w: 6, h: 1 })
+    p.put(mut g, "abc", Style {})
+    p.put(mut g, "defg", Style {})
+    p.put(mut g, "x", Style {})
+    assert g.dump() == "abcde…  \n"
+}
+
+test "wraps on words" {
+    assert wrap("one two three four", 9) == ["one two", "three", "four"]
+    assert wrap("", 5) == [""]
+    assert wrap("abcdefghij", 4) == ["abcd", "efgh", "ij"]
+}
+
+test "only changed cells are sent" {
+    let a = Grid.new(10, 2)
+    let b = Grid.new(10, 2)
+    let _ = b.text(3, 1, 10, "hi", fg(GREEN))
+    let out = std.bytes.Bytes.new()
+    push_changes(mut out, a, b)
+    assert out.to_str()? == "\u{1b}[2;4H\u{1b}[0;38;5;2mhi\u{1b}[0m"
+    out.clear()
+    push_changes(mut out, b, b)
+    assert out.is_empty()
+}
+
+test "cells are shared out by weight" {
+    assert shares(180, [2, 1, 1, 1, 1]) == [60, 90, 120, 150, 180]
+    assert shares(100, [2, 1, 1, 1, 1]) == [33, 50, 67, 83, 100]
+}

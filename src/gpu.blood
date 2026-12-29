@@ -1,0 +1,386 @@
+/// GPU use on Intel (xe, i915) and AMD (amdgpu).
+///
+/// How busy the whole GPU is comes from sysfs, and use per engine and per process from the DRM files
+/// that processes have open. xe counts cycles there (`drm-cycles-<engine>` of
+/// `drm-total-cycles-<engine>`); i915 and amdgpu count nanoseconds (`drm-engine-<engine>`).
+namespace nattop
+
+pub struct Engine {
+    pub name: str
+    pub pct: f64 = 0.0
+}
+
+/// One open DRM file, counted once per process and client.
+struct GpuClient {
+    pid: i32
+    fd: i32
+    id: u64
+    engines: Vec<(str, u64, u64)>
+    fresh: bool = true
+}
+
+pub struct Gpu {
+    pub found: bool = false
+    pub name: str = ""
+    pub driver: str = ""
+    pub busy: f64 = 0.0
+    pub mhz: Option<u64> = .None
+    pub max_mhz: Option<u64> = .None
+    pub vram_used: Option<u64> = .None
+    pub vram_total: Option<u64> = .None
+    pub engines: Vec<Engine>
+    card: str = ""
+    idle_fds: Vec<i32>
+    idle: Vec<u64>
+    idle_at: u64 = 0
+    mhz_fd: i32 = -1
+    busy_fd: i32 = -1
+    vram_fd: i32 = -1
+    clients: Vec<GpuClient>
+    /// How many files each process had open when it was last looked through.
+    counts: Map<i32, u64>
+    tick: u64 = 0
+}
+
+pub fn Gpu.none() -> Gpu { Gpu { engines: [], idle_fds: [], idle: [], clients: [], counts: Map.new() } }
+
+priv fn find_card(mut buf: Scratch) -> str needs { C } {
+    let first = ""
+    for name in list_dir("/sys/class/drm") {
+        if !name.starts_with("card") || name.contains("-") { continue }
+        let path = "/sys/class/drm/$name"
+        // The card behind the boot display wins.
+        if buf.number("$path/device/boot_vga") == .Some(1) { return path }
+        if first.is_empty() { first = path }
+    }
+    first
+}
+
+pub fn Gpu.detect(mut buf: Scratch) -> Gpu needs { C } {
+    let g = Gpu.none()
+    g.card = find_card(mut buf)
+    if g.card.is_empty() { return g }
+    let dev = "${g.card}/device"
+    let .Some(link) = read_link("$dev/driver") else { return g }
+    let b = std.bytes.of_str(link)
+    g.driver = link[(if std.bytes.rfind_byte(b, '/') is .Some(i) { i + 1 } else { 0 })..].clone()
+    g.found = true
+    match g.driver {
+        "xe" => {
+            for tile in list_dir(dev) {
+                if !tile.starts_with("tile") { continue }
+                for gt in list_dir("$dev/$tile") {
+                    let fd = open_read("$dev/$tile/$gt/gtidle/idle_residency_ms")
+                    if fd >= 0 { g.idle_fds.push(fd) }
+                }
+            }
+            let freq = "$dev/tile0/gt0/freq0"
+            g.mhz_fd = open_read("$freq/act_freq")
+            g.max_mhz = buf.number("$freq/rp0_freq")
+            if g.max_mhz is .None { g.max_mhz = buf.number("$freq/max_freq") }
+        },
+        "i915" => {
+            for gt in list_dir("${g.card}/gt") {
+                let fd = open_read("${g.card}/gt/$gt/rc6_residency_ms")
+                if fd >= 0 { g.idle_fds.push(fd) }
+            }
+            if g.idle_fds.is_empty() {
+                let fd = open_read("${g.card}/power/rc6_residency_ms")
+                if fd >= 0 { g.idle_fds.push(fd) }
+            }
+            g.mhz_fd = open_read("${g.card}/gt_act_freq_mhz")
+            g.max_mhz = buf.number("${g.card}/gt_RP0_freq_mhz")
+            if g.max_mhz is .None { g.max_mhz = buf.number("${g.card}/gt_max_freq_mhz") }
+        },
+        "amdgpu" => {
+            g.busy_fd = open_read("$dev/gpu_busy_percent")
+            g.mhz_fd = open_read("$dev/pp_dpm_sclk")
+        },
+        _ => {},
+    }
+    g.vram_fd = open_read("$dev/mem_info_vram_used")
+    g.vram_total = buf.number("$dev/mem_info_vram_total")
+    g
+}
+
+/// Looks the GPU's name up, which means going through a big file; only the GPU tab shows it.
+pub fn Gpu.find_name(mut g: Gpu, mut buf: Scratch) needs { C } {
+    if !g.found || !g.name.is_empty() { return }
+    let vendor = (buf.line("${g.card}/device/vendor") ?? "").replace("0x", "")
+    let device = (buf.line("${g.card}/device/device") ?? "").replace("0x", "")
+    let maker = match vendor {
+        "8086" => "Intel",
+        "1002" => "AMD",
+        "10de" => "NVIDIA",
+        _ => "",
+    }
+    g.name = "$maker GPU $device".trim().clone()
+    let db = Scratch.new()
+    if !db.load("/usr/share/hwdata/pci.ids") && !db.load("/usr/share/misc/pci.ids") { return }
+    let b = db.bytes()
+    let at: u64 = 0
+    let inside = false
+    while at < b.len() {
+        let line = next_line(b, mut at)
+        if line.is_empty() || line[0] != '\t' {
+            if inside { return }
+            inside = line.starts_with(std.bytes.of_str(vendor))
+        } else if inside && line.len() > 5 && line[1] != '\t' && line[1..].starts_with(std.bytes.of_str(device)) {
+            let model = lossy(std.bytes.trim_ascii(line[5..]))
+            g.name = "$maker $model".trim().clone()
+            return
+        }
+    }
+}
+
+struct FdInfo {
+    id: u64 = 0
+    known: bool = false
+    /// Engine, busy counter, total counter or 0 when busy is in nanoseconds.
+    engines: Vec<(str, u64, u64)>
+    mem: u64 = 0
+}
+
+fn parse_fdinfo(b: [u8]) -> FdInfo {
+    let info = FdInfo { engines: [] }
+    let capacity: Vec<(str, u64)> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let line = next_line(b, mut at)
+        if !line.starts_with(b"drm-") { continue }
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        let key = line[4..colon]
+        let f = std.num.min(colon + 1, line.len())
+        let value = next_field(line, mut f)
+        let n = leading_number(value)
+        if key.starts_with(b"client-id") {
+            info.id = n
+            info.known = true
+        } else if key.starts_with(b"pdev") {
+            info.known = true
+        } else if key.starts_with(b"engine-capacity-") {
+            capacity.push((lossy(key[16..]), n))
+        } else if key.starts_with(b"engine-") {
+            info.engines.push((lossy(key[7..]), n, 0))
+        } else if key.starts_with(b"cycles-") {
+            info.engines.push((lossy(key[7..]), n, 0))
+        } else if key.starts_with(b"total-cycles-") {
+            let name = lossy(key[13..])
+            for e in mut info.engines {
+                if e.0 == name { e.2 = n }
+            }
+        } else if key.starts_with(b"resident-") || key.starts_with(b"memory-") {
+            let unit = next_field(line, mut f)
+            let scale: u64 = if unit.is_empty() { 1 } else { match unit[0] {
+                'K' => 1024,
+                'M' => 1048576,
+                'G' => 1073741824,
+                _ => 1,
+            } }
+            info.mem += n * scale
+        }
+    }
+    // Engines that there are several of report the sum of their time.
+    for e in mut info.engines {
+        for c in capacity {
+            if c.0 == e.0 && c.1 > 1 && e.2 == 0 { e.1 /= c.1 }
+        }
+    }
+    info
+}
+
+priv fn engine_order(e: str) -> u64 {
+    match e {
+        "rcs" => 0,
+        "render" => 0,
+        "gfx" => 0,
+        "ccs" => 1,
+        "compute" => 1,
+        "vcs" => 2,
+        "video" => 2,
+        "dec" => 2,
+        "vecs" => 3,
+        "video-enhance" => 3,
+        "enc" => 3,
+        "bcs" => 4,
+        "copy" => 4,
+        _ => 5,
+    }
+}
+
+priv fn engine_label(e: str) -> str {
+    match e {
+        "enc" => "Video encode",
+        "jpeg" => "JPEG",
+        _ => match engine_order(e) {
+            0 => "3D / render",
+            1 => "Compute",
+            2 => "Video decode",
+            3 => "Video enhance",
+            4 => "Copy (blitter)",
+            _ => e.clone(),
+        },
+    }
+}
+
+/// Finds the DRM files of processes that opened or closed something since the last look.
+priv fn Gpu.find_clients(mut g: Gpu, procs: Procs, all: bool, mut buf: Scratch, mut dir: Vec<u8>) needs { C } {
+    for p in procs.list {
+        if p.kind != .Process || p.change == .Exiting { continue }
+        let raw: [u8; 256] = [0; 256]
+        let path = "/proc/${p.pid}/fd"
+        let _ = C.statx(AT_FDCWD, c_string(path), 0, 0x200, mut raw) catch { std.os.Errno { .. } => continue }
+        // The size of the directory is the number of open files since Linux 6.2, and 0 before.
+        let count = std.bytes.load_u64_le(raw, 40)
+        if !all && count > 0 && g.counts.get_cloned(p.pid) == .Some(count) { continue }
+        g.counts.insert(p.pid, count)
+        for c in mut g.clients {
+            if c.pid == p.pid { c.fresh = false }
+        }
+        let fd = open_read(path)
+        if fd < 0 { continue }
+        let files: Vec<i32> = []
+        let _ = each_entry(fd, mut dir) { name =>
+            let target: [u8; 16] = [0; 16]
+            let n = C.readlinkat(fd, c_string(name), mut target) catch { std.os.Errno { .. } => 0 }
+            if target[0..n.to_u64()].starts_with(b"/dev/dri/") { files.push(leading_number(name).to_i32()) }
+        }
+        close_fd(fd)
+        for f in files {
+            let info_fd = open_read("/proc/${p.pid}/fdinfo/$f")
+            let keep = false
+            if info_fd >= 0 && buf.reload(info_fd) {
+                let info = parse_fdinfo(buf.bytes())
+                if info.known {
+                    let again = false
+                    for c in mut g.clients {
+                        if c.pid == p.pid && c.id == info.id {
+                            // The file that was open may be the one that's closed now.
+                            again = true
+                            if !c.fresh {
+                                std.mem.swap(mut c.fd, mut info_fd)
+                                c.fresh = true
+                            }
+                        }
+                    }
+                    if !again {
+                        g.clients.push(GpuClient { pid: p.pid, fd: info_fd, id: info.id, engines: [] })
+                        keep = true
+                    }
+                }
+            }
+            if !keep { close_fd(info_fd) }
+        }
+        let i: u64 = 0
+        while i < g.clients.len() {
+            if g.clients[i].pid == p.pid && !g.clients[i].fresh { g.drop_client(i) } else { i += 1 }
+        }
+    }
+}
+
+priv fn Gpu.drop_client(mut g: Gpu, i: u64) needs { C } {
+    close_fd(g.clients[i].fd)
+    let _ = g.counts.remove(g.clients[i].pid)
+    let _ = try g.clients.remove(i)
+}
+
+pub fn Gpu.sample(mut g: Gpu, mut procs: Procs, detail: bool, mut buf: Scratch, mut dir: Vec<u8>) needs { C } {
+    if !g.found { return }
+    let at = now()
+    if g.mhz_fd >= 0 && buf.reload(g.mhz_fd) { g.mhz = if g.driver == "amdgpu" { current_clock(buf.bytes()) } else { whole_number(buf.bytes()) } }
+    if g.vram_fd >= 0 && buf.reload(g.vram_fd) { g.vram_used = whole_number(buf.bytes()) }
+    if g.busy_fd >= 0 && buf.reload(g.busy_fd) { g.busy = leading_number(buf.bytes()).to_f64() }
+    // Every GT, render and media, idles on its own; the busiest counts.
+    let ms = less(at, g.idle_at).to_f64() / MILLI.to_f64()
+    let busiest = 0.0
+    for i in 0..g.idle_fds.len() {
+        if !buf.reload(g.idle_fds[i]) { continue }
+        let idle = leading_number(buf.bytes())
+        if g.idle.len() <= i { g.idle.push(idle) }
+        busiest = std.num.max(busiest, std.f64.clamp(100.0 * (1.0 - less(idle, g.idle[i]).to_f64() / ms), 0.0, 100.0))
+        g.idle[i] = idle
+    }
+    if !g.idle.is_empty() && g.idle_at > 0 { g.busy = busiest }
+    g.idle_at = at
+
+    if detail || g.tick % 5 == 0 { g.find_clients(procs, g.tick % 60 == 0, mut buf, mut dir) }
+    g.tick += 1
+    for p in mut procs.list {
+        p.gpu_pct = if detail && p.kind == .Process && p.change != .Exiting { .Some(0.0) } else { .None }
+        p.gpu_mem = 0
+    }
+    let engines: Vec<Engine> = []
+    let i: u64 = 0
+    while i < g.clients.len() {
+        if !buf.reload(g.clients[i].fd) || buf.len == 0 {
+            g.drop_client(i)
+            continue
+        }
+        let info = parse_fdinfo(buf.bytes())
+        let best = 0.0
+        for e in mut info.engines {
+            if e.2 == 0 { e.2 = at }
+            let pct = 0.0
+            for old in g.clients[i].engines {
+                if old.0 == e.0 && e.2 > old.2 { pct = std.num.min(less(e.1, old.1).to_f64() * 100.0 / (e.2 - old.2).to_f64(), 100.0) }
+            }
+            best = std.num.max(best, pct)
+            let seen = false
+            for x in mut engines {
+                if x.name == e.0 {
+                    x.pct = std.num.min(x.pct + pct, 100.0)
+                    seen = true
+                }
+            }
+            if !seen { engines.push(Engine { name: e.0.clone(), pct }) }
+        }
+        if detail {
+            if procs.slot(g.clients[i].pid) is .Some(at) {
+                procs.list[at].gpu_pct = .Some(std.num.min((procs.list[at].gpu_pct ?? 0.0) + best, 100.0))
+                procs.list[at].gpu_mem += info.mem
+            }
+        }
+        g.clients[i].engines = info.engines.clone()
+        i += 1
+    }
+    engines.sort_by { a, b =>
+        let x = engine_order(a.name)
+        let y = engine_order(b.name)
+        if x == y { a.name.cmp(b.name) } else { x.cmp(y) }
+    }
+    // What the engines did is the real work. Residency also counts waking up, and reads high on a
+    // quiet desktop.
+    if !engines.is_empty() {
+        g.busy = 0.0
+        for e in mut engines {
+            g.busy = std.num.max(g.busy, e.pct)
+            e.name = engine_label(e.name)
+        }
+    }
+    g.engines = move engines
+}
+
+/// The clock marked with `*` in amdgpu's list.
+priv fn current_clock(b: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    while at < b.len() {
+        let line = std.bytes.trim_ascii(next_line(b, mut at))
+        if line.ends_with(b"*") {
+            let f: u64 = 0
+            skip_fields(line, mut f, 1)
+            return .Some(next_number(line, mut f))
+        }
+    }
+    .None
+}
+
+test "xe counts cycles" {
+    let i = parse_fdinfo(b"pos:\t0\ndrm-driver:\txe\ndrm-client-id:\t7\ndrm-pdev:\t0000:00:02.0\ndrm-total-system:\t0\ndrm-resident-system:\t0\ndrm-total-gtt:\t574948 KiB\ndrm-resident-gtt:\t574948 KiB\ndrm-cycles-rcs:\t13371680622\ndrm-total-cycles-rcs:\t202184220570\n")
+    assert i.id == 7 && i.known && i.mem == 574948 * 1024
+    assert i.engines == [("rcs", 13371680622, 202184220570)]
+}
+
+test "i915 counts nanoseconds" {
+    let i = parse_fdinfo(b"drm-pdev:\t0000:00:02.0\ndrm-client-id:\t3\ndrm-engine-render:\t1000 ns\ndrm-engine-capacity-video:\t2\ndrm-engine-video:\t400 ns\n")
+    assert i.engines == [("render", 1000, 0), ("video", 200, 0)]
+}

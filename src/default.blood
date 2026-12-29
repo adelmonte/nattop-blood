@@ -1,0 +1,74 @@
+namespace nattop
+
+/// Written to disk on the first run: every option with its default and a comment.
+pub const DEFAULT_TOML: str = r##"# nattop configuration
+# Every option is listed here with its default value.
+# Delete a line to go back to the default. Settings changed inside nattop
+# (sort order, columns, toggles) are saved back to this file.
+
+[general]
+# Mouse: click to select, double-click for details, right-click for a menu,
+# click a column header to sort by it, wheel to scroll
+mouse = true
+# Seconds between refreshes (change live with [ and ])
+interval = 1.0
+# Graphs pinned above the table: "full", "compact" (one line) or "off"  (toggle with v)
+graphs = "full"
+# Draw the graphs in real pixels where the terminal supports it (kitty, Ghostty);
+# braille everywhere else
+pixel_graphs = true
+# Seconds to highlight new (green) and exited (red) processes; 0 turns it off
+highlight_changes = 5
+# Ask before sending a signal
+confirm_signals = true
+
+[display]
+# CPU% where 100 means the whole machine (htop's NCPU%). false: 100 per core
+normalize_cpu = true
+hide_kernel_threads = true
+hide_threads = true
+# Show /usr/bin/ in front of program names
+full_path = false
+# Highlight program names of your own processes; others' stay plain
+highlight_mine = true
+
+# Each table: columns in order, sort column, and whether biggest comes first.
+# Column names: pid ppid user state nice priority threads cpu mem memory
+# virtual shared cpu_time started core read write io read_total write_total
+# io_wait io_priority gpu gpu_mem command.  Press C in the app to pick them.
+[processes]
+columns = ["cpu_time", "pid", "state", "nice", "priority", "memory", "user", "cpu", "mem", "command"]
+sort = "cpu"
+descending = true
+tree = false
+
+[disk]
+columns = ["pid", "user", "io_priority", "read", "write", "io", "io_wait", "command"]
+sort = "io"
+descending = true
+
+[gpu]
+columns = ["pid", "user", "gpu", "gpu_mem", "cpu", "memory", "command"]
+sort = "gpu"
+descending = true
+
+[theme]
+# Defaults use your terminal's own 16 colours, so nattop matches your palette.
+# preset = "dark"        # "dark" or "mono". The NO_COLOR env var also forces mono.
+# accent = "green"       # names ("blue"), 0-255 indexes, or "#rrggbb"
+# fg = "reset"
+# dim = "gray"
+# border = "darkgray"
+# selection = "cyan"     # selected row background
+# ok = "green"
+# warn = "yellow"
+# error = "red"
+# info = "blue"
+
+[keys]
+# Rebind any action: action_name = ["key", "another-key"]. [] unbinds.
+# Key syntax: "j", "J", "ctrl-p", "alt-x", "shift-tab", "enter", "space",
+# "esc", "up", "pgdn", "home", "delete", "f1".
+# Press ? in the app to see every action name and its current keys.
+# signal = ["x", "delete"]
+"##

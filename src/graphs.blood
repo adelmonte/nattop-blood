@@ -1,0 +1,191 @@
+/// The graphs above every tab: CPU, memory, network, disk and GPU.
+namespace nattop
+
+@derive(Copy, Eq)
+enum Panel { Cpu, Mem, Net, Disk, Gpu }
+
+priv fn Panel.target(p: Panel) -> Target {
+    match p {
+        .Cpu => .Panel { tab: .Processes, sort: .Some(.Cpu) },
+        .Mem => .Panel { tab: .Processes, sort: .Some(.Memory) },
+        .Net => .Panel { tab: .Network, sort: .None },
+        .Disk => .Panel { tab: .Disk, sort: .None },
+        .Gpu => .Panel { tab: .Gpu, sort: .None },
+    }
+}
+
+/// A thin line in braille, the newest value on the right. A cell has 2 × 4 dots.
+pub fn draw_braille(mut g: Grid, r: Rect, values: Vec<f64>, s: Style) {
+    if r.w == 0 || r.h == 0 { return }
+    let w = r.w * 2
+    let h = r.h * 4
+    let n = std.num.min(values.len(), w)
+    let bits: Vec<u8> = std.Vec.zeroed_u8(r.w * r.h)
+    let dots: [u8; 8] = [0x01, 0x02, 0x04, 0x40, 0x08, 0x10, 0x20, 0x80]
+    let before: u64 = 0
+    for i in 0..n {
+        let v = std.f64.clamp(values[values.len() - n + i], 0.0, 1.0)
+        let y = std.num.min((v * (h - 1).to_f64()).round().to_u64(), h - 1)
+        if i == 0 { before = y }
+        let x = w - n + i
+        // Joined to the value before, so that steep changes stay one line.
+        for up in std.num.min(before, y)..std.num.max(before, y) + 1 {
+            let down = h - 1 - up
+            bits[down / 4 * r.w + x / 2] |= dots[x % 2 * 4 + down % 4]
+        }
+        before = y
+    }
+    for i in 0..bits.len() {
+        if bits[i] != 0 { g.set(r.x + i % r.w, r.y + i / r.w, 0x2800 + bits[i].to_u32(), s) }
+    }
+}
+
+/// Plain until it needs attention, so that it doesn't blend into the panel's name.
+priv fn reading(t: Theme, pct: f64) -> Style { if pct >= 60.0 { t.level(pct) } else { t.text() } }
+
+/// Draws the frame and its title, and returns what's inside.
+priv fn graph_frame(mut g: Grid, r: Rect, t: Theme, name: str, parts: Vec<Span>) -> Rect {
+    g.frame(r, t.edge())
+    let p = pen(Rect { x: r.x + 1, y: r.y, w: less(r.w, 2), h: 1 })
+    p.end = less(r.right(), 1)
+    let x = g.text(p.x, p.y, p.end, " $name ", t.accented())
+    for s in parts { x = g.text(x, p.y, p.end, s.text, s.style) }
+    let _ = g.text(x, p.y, p.end, " ", Style {})
+    r.inner()
+}
+
+/// The newest values of a series as a line of a graph across `r`.
+priv fn App.graph(mut a: App, mut g: Grid, r: Rect, floor: bool, lines: Vec<(Vec<f64>, u32)>) {
+    if !a.pixels.active() {
+        for l in lines { draw_braille(mut g, r, l.0, a.theme.style(l.1)) }
+        return
+    }
+    let out: Vec<Line> = []
+    for l in lines { out.push(Line { values: l.0.clone(), color: a.pixels.rgb(l.1) }) }
+    a.pixels.plot(mut g, r, floor, out)
+}
+
+priv fn App.cpu_graph(mut a: App, mut g: Grid, r: Rect) {
+    let t = a.theme
+    let parts: Vec<Span> = [span("${pct(a.m.cpu.total)}%", reading(t, a.m.cpu.total))]
+    let mhz = a.m.cpu.avg_freq()
+    if mhz > 0 { parts.push(span(" · ${fixed(mhz.to_f64() / 1000.0, 1)} GHz", t.faint())) }
+    if a.m.sensors.cpu_temp is .Some(c) {
+        parts.push(span(" · ${fixed(c, 0)}°C", if c >= 90.0 { t.bad() } else if c >= 75.0 { t.warning() } else { t.faint() }))
+    }
+    let inner = graph_frame(mut g, r, t, "CPU", parts)
+    a.graph(mut g, inner, true, [(a.hist.cpu.scaled(inner.w * 2 + 1, 100.0), t.ok)])
+}
+
+priv fn App.mem_graph(mut a: App, mut g: Grid, r: Rect) {
+    let t = a.theme
+    let m = a.m.mem
+    let parts: Vec<Span> = [span("${size(m.used)} / ${size(m.total)}", reading(t, m.used_pct()))]
+    let lines: Vec<(Vec<f64>, u32)> = [(a.hist.mem.scaled(r.w * 2, 100.0), t.warn)]
+    // Swap gets a line of its own, and this reading is its key.
+    if m.swap_total > 0 {
+        parts.push(span(" · swap ${size(m.swap_used)}", t.bad()))
+        lines.push((a.hist.swap.scaled(r.w * 2, 100.0), t.error))
+    }
+    let inner = graph_frame(mut g, r, t, "Memory", parts)
+    a.graph(mut g, inner, true, lines)
+}
+
+/// Network or disk: two graphs of half the height.
+priv fn App.dual_graph(mut a: App, mut g: Grid, r: Rect, net: bool) {
+    let t = a.theme
+    let name = if net { "Network" } else { "Disk" }
+    let first = if net { "↓" } else { "R " }
+    let second = if net { "↑" } else { "W " }
+    let x = rate(if net { a.m.net.rx() } else { a.m.disks.read_bps() })
+    let y = rate(if net { a.m.net.tx() } else { a.m.disks.write_bps() })
+    // In a narrow panel the "/s" goes first, so that both still fit.
+    if name.len() + width(first) + width(second) + x.len() + y.len() + 6 > r.w {
+        x = x[..x.len() - 2].clone()
+        y = y[..y.len() - 2].clone()
+    }
+    let inner = graph_frame(mut g, r, t, name, [span("$first$x", t.note()), span(" ", t.faint()), span("$second$y", t.style(MAGENTA))])
+    if inner.h == 0 || inner.w < 4 { return }
+    let n = inner.w * 2
+    let up = if net { a.hist.rx.max(n) } else { a.hist.read.max(n) }
+    let down = if net { a.hist.tx.max(n) } else { a.hist.write.max(n) }
+    // Never less than 1 KiB/s across, so that idle noise stays flat. In pixels each half has its own
+    // scale, so that a trickle still shows beside a big download.
+    let pixels = a.pixels.active()
+    let both = std.num.max(std.num.max(up, down), 1024.0)
+    let up_max = if pixels { std.num.max(up, 32768.0) } else { both }
+    let down_max = if pixels { std.num.max(down, 32768.0) } else { both }
+    let count = if pixels { n + 1 } else { n }
+    let top = Rect { h: (inner.h + 1) / 2, ..inner }
+    let bottom = inner.below(top.h)
+    a.graph(mut g, top, false, [(if net { a.hist.rx.scaled(count, up_max) } else { a.hist.read.scaled(count, up_max) }, t.info)])
+    a.graph(mut g, bottom, true, [(if net { a.hist.tx.scaled(count, down_max) } else { a.hist.write.scaled(count, down_max) }, MAGENTA)])
+}
+
+priv fn App.gpu_graph(mut a: App, mut g: Grid, r: Rect) {
+    let t = a.theme
+    let parts: Vec<Span> = [span("${pct(a.m.gpu.busy)}%", reading(t, a.m.gpu.busy))]
+    // A clock of 0 means that it's switched off between frames.
+    if a.m.gpu.mhz is .Some(mhz) { parts.push(span(if mhz == 0 { " · asleep" } else { " · $mhz MHz" }, t.faint())) }
+    let inner = graph_frame(mut g, r, t, "GPU", parts)
+    a.graph(mut g, inner, true, [(a.hist.gpu.scaled(inner.w * 2 + 1, 100.0), BLUE)])
+}
+
+pub fn App.draw_graphs(mut a: App, mut g: Grid, r: Rect) {
+    let panels: Vec<Panel> = [.Cpu, .Mem, .Net, .Disk]
+    if a.m.gpu.found { panels.push(.Gpu) }
+    // The least useful ones go until the rest fits.
+    for drop in [Panel.Disk, Panel.Gpu, Panel.Net, Panel.Mem] {
+        if 30 + (panels.len() - 1) * 18 > r.w { panels.retain { p => p != drop } }
+    }
+    let weights: Vec<u64> = []
+    for p in panels { weights.push(if p == .Cpu { 2 } else { 1 }) }
+    let ends = shares(r.w, weights)
+    let x = r.x
+    for i in 0..panels.len() {
+        let area = Rect { x, w: r.x + ends[i] - x, ..r }
+        x = area.right()
+        a.area(area, panels[i].target())
+        match panels[i] {
+            .Cpu => a.cpu_graph(mut g, area),
+            .Mem => a.mem_graph(mut g, area),
+            .Net => a.dual_graph(mut g, area, true),
+            .Disk => a.dual_graph(mut g, area, false),
+            .Gpu => a.gpu_graph(mut g, area),
+        }
+    }
+}
+
+priv fn small_meter(t: Theme, name: str, v: f64, text: str) -> Vec<Span> {
+    let l = meter(t, name, 0, v, 8, text.clone())
+    l[0].style = t.accented()
+    l
+}
+
+/// One line of meters, for small terminals or when asked for.
+pub fn App.draw_compact(mut a: App, mut g: Grid, r: Rect) {
+    let t = a.theme
+    let m = a.m.mem
+    let parts: Vec<(Vec<Span>, Panel)> = [
+        (small_meter(t, "CPU", a.m.cpu.total, "${pct(a.m.cpu.total)}%"), .Cpu),
+        (small_meter(t, "Mem", m.used_pct(), "${size(m.used)}/${size(m.total)}"), .Mem),
+        ([span("Net ", t.accented()), span("↓${rate(a.m.net.rx())} ↑${rate(a.m.net.tx())}", t.text())], .Net),
+        ([span("Disk ", t.accented()), span("R ${rate(a.m.disks.read_bps())} W ${rate(a.m.disks.write_bps())}", t.text())], .Disk),
+    ]
+    if a.m.gpu.found { parts.push((small_meter(t, "GPU", a.m.gpu.busy, "${pct(a.m.gpu.busy)}%"), .Gpu)) }
+    let x = r.x + 1
+    for p in parts {
+        let w = line_width(p.0)
+        if x + w > r.right() { return }
+        let area = Rect { x, y: r.y, w, h: 1 }
+        g.line(area, p.0)
+        a.area(area, p.1.target())
+        x += w + 3
+    }
+}
+
+test "braille lines are joined" {
+    let g = Grid.new(2, 1)
+    draw_braille(mut g, g.area(), [0.0, 0.0, 1.0, 1.0], Style {})
+    assert g.dump() == "⣀⡏\n"
+}

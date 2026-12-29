@@ -1,0 +1,16 @@
+/// `nattop`: a modern, readable process and system monitor.
+Package {
+    name: "nattop"
+    version: "0.1.0"
+    src: "src"
+    entry: "nattop.main"
+    ffi: Ffi {
+        symbols: [
+            "openat", "close", "read", "write", "pread", "lseek", "getdents64", "readlinkat", "statx", "statvfs",
+            "ioctl", "poll", "tcgetattr", "tcsetattr", "signalfd", "sigemptyset", "sigaddset", "pthread_sigmask",
+            "kill", "setpriority", "syscall", "getuid", "getpid", "getrlimit", "setrlimit", "sysconf", "uname",
+            "getifaddrs", "freeifaddrs", "memcpy", "localtime_r", "clock_gettime", "mkdirat", "renameat", "isatty",
+            "pipe2", "fork", "dup2", "waitpid", "_exit",
+        ]
+    }
+}

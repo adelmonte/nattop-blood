@@ -1,0 +1,111 @@
+/// Numbers for people: sizes, rates, durations, times.
+namespace nattop
+
+pub const UNITS: str = "BKMGTP"
+
+/// `x` with a fixed number of decimals, rounding halves to even.
+pub fn fixed(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed_ties_even(x, decimals) }
+
+/// A size as its number and unit, so that callers can colour the unit: `512K`, `177M`, `1.20G`.
+pub fn size_parts(bytes: u64) -> (str, u8) {
+    let v = bytes.to_f64()
+    let i: u64 = 0
+    while v >= 1024.0 && i < 5 {
+        v /= 1024.0
+        i += 1
+    }
+    let decimals: u64 = if i == 0 || v >= 100.0 { 0 } else if v >= 10.0 { 1 } else { 2 }
+    let n = fixed(v, decimals)
+    // "1024" would read wider than it is, so it goes to the next unit instead.
+    if n == "1024" && i < 5 { return ("1.00", UNITS.byte(i + 1)) }
+    (n, UNITS.byte(i))
+}
+
+pub fn push_size(mut s: str, bytes: u64) {
+    let (n, unit) = size_parts(bytes)
+    s.push(n)
+    let _ = std.text.push_scalar(mut s, unit.to_u32())
+}
+
+pub fn size(bytes: u64) -> str {
+    let s = ""
+    push_size(mut s, bytes)
+    s
+}
+
+/// Bytes per second: `47K/s`.
+pub fn rate(bps: f64) -> str {
+    let s = size(bps.to_u64())
+    s.push("/s")
+    s
+}
+
+/// A coarse duration: `3d 4h`, `4h 12m`, `12m`, `40s`.
+pub fn duration(secs: u64) -> str {
+    let d = secs / 86400
+    let h = secs % 86400 / 3600
+    let m = secs % 3600 / 60
+    if d > 0 { "${d}d ${h}h" } else if h > 0 { "${h}h ${m}m" } else if m > 0 { "${m}m" } else { "${secs}s" }
+}
+
+pub fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// CPU time: `0:05.70`, `22:11.27`, `3:41:07`, `12d 3h`.
+pub fn cpu_time(secs: f64) -> str {
+    let total = std.num.max(secs, 0.0)
+    let s = total.to_u64()
+    if s < 3600 {
+        let rest = fixed(total - (s / 60 * 60).to_f64(), 2)
+        let zero = if rest.len() < 5 { "0" } else { "" }
+        "${s / 60}:$zero$rest"
+    } else if s < 360_000 {
+        "${s / 3600}:${two(s % 3600 / 60)}:${two(s % 60)}"
+    } else {
+        duration(s)
+    }
+}
+
+pub fn pct(v: f64) -> str { fixed(v, if v >= 99.95 && v < 1000.0 { 0 } else { 1 }) }
+
+/// Local time as C's `struct tm`: seconds, minutes, hours, day, month, year, weekday, day of the year.
+priv fn local(unix: i64) -> [i32; 16] needs { C } {
+    let tm: [i32; 16] = [0; 16]
+    let _ = C.localtime_r([unix], mut tm)
+    tm
+}
+
+const MONTHS: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+/// `14:05` for a time today, `Nov 28` for another day.
+pub fn start_time(unix: i64, today: i64) -> str needs { C } {
+    let t = local(unix)
+    let n = local(today)
+    if t[5] == n[5] && t[7] == n[7] { return "${two(t[2].to_u64())}:${two(t[1].to_u64())}" }
+    let m = t[4].to_u64() * 3
+    let month: str = MONTHS[m..m + 3]
+    "$month ${two(t[3].to_u64())}"
+}
+
+/// `2026-11-29 14:05:09`
+pub fn datetime(unix: i64) -> str needs { C } {
+    let t = local(unix)
+    let date = "${t[5] + 1900}-${two(t[4].to_u64() + 1)}-${two(t[3].to_u64())}"
+    "$date ${two(t[2].to_u64())}:${two(t[1].to_u64())}:${two(t[0].to_u64())}"
+}
+
+test "sizes" {
+    assert size(0) == "0B"
+    assert size(512 * 1024) == "512K"
+    assert size(177 * 1024 * 1024) == "177M"
+    assert size(1288490188) == "1.20G"
+    assert size(15 * 1024 * 1024 + 300 * 1024) == "15.3M"
+    assert size(1024 * 1024 - 1) == "1.00M"
+    assert rate(48128.0) == "47.0K/s"
+}
+
+test "times" {
+    assert cpu_time(5.7) == "0:05.70"
+    assert cpu_time(1331.27) == "22:11.27"
+    assert cpu_time(13267.0) == "3:41:07"
+    assert duration(3 * 86400 + 4 * 3600 + 5) == "3d 4h"
+}

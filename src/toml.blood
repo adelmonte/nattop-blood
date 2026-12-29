@@ -1,0 +1,238 @@
+/// The part of TOML a config file uses, and changing one value while leaving the rest of the file,
+/// comments included, as it was.
+namespace nattop
+
+pub enum Value {
+    Text { text: str }
+    Number { n: f64 }
+    Bool { on: bool }
+    Texts { items: Vec<str> }
+    Other
+}
+
+pub struct Entry {
+    pub table: str
+    pub key: str
+    pub value: Value
+    /// Where the value is in the text.
+    from: u64
+    to: u64
+}
+
+pub struct TomlError { pub message: str }
+
+pub struct Toml {
+    pub entries: Vec<Entry>
+    /// Tables, and where the line of each header ends.
+    tables: Vec<(str, u64)>
+}
+
+priv fn bad(b: [u8], at: u64, what: str) -> TomlError {
+    let line = std.bytes.count_byte(b[0..std.num.min(at, b.len())], '\n') + 1
+    TomlError { message: "line $line: $what" }
+}
+
+priv fn skip_blank(b: [u8], mut at: u64) {
+    while at < b.len() && (b[at] == ' ' || b[at] == '\t' || b[at] == '\r') { at += 1 }
+}
+
+/// Past spaces, line ends and comments.
+priv fn skip_space(b: [u8], mut at: u64) {
+    while at < b.len() {
+        if b[at] == '#' {
+            at = std.bytes.find_byte(b, at, b.len(), '\n')
+        } else if std.bytes.is_space(b[at]) {
+            at += 1
+        } else {
+            return
+        }
+    }
+}
+
+/// Nothing but a comment may follow on this line.
+priv fn end_line(b: [u8], mut at: u64) fails { TomlError } {
+    skip_blank(b, mut at)
+    if at < b.len() && b[at] == '#' { at = std.bytes.find_byte(b, at, b.len(), '\n') }
+    if at < b.len() && b[at] != '\n' { fail bad(b, at, "expected the end of the line") }
+}
+
+priv fn parse_text(b: [u8], mut at: u64) -> str fails { TomlError } {
+    let quote = b[at]
+    at += 1
+    let out: Vec<u8> = []
+    loop {
+        if at >= b.len() || b[at] == '\n' { fail bad(b, at, "unfinished string") }
+        let c = b[at]
+        at += 1
+        if c == quote { return lossy(out) }
+        if c != '\\' || quote == '\'' {
+            out.push(c)
+            continue
+        }
+        if at >= b.len() { fail bad(b, at, "unfinished string") }
+        let e = b[at]
+        at += 1
+        match e {
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            _ => {
+                let n: u64 = if e == 'u' { 4 } else if e == 'U' { 8 } else { 0 }
+                if n == 0 || at + n > b.len() { fail bad(b, at, "unknown escape in a string") }
+                let cp = std.num.parse_u64_radix(lossy(b[at..at + n]), 16) catch { _ => fail bad(b, at, "unknown escape in a string") }
+                let _ = out.push_scalar(cp.to_u32())
+                at += n
+            },
+        }
+    }
+}
+
+priv fn bare_key(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '-' }
+
+/// A key, whose parts are joined with dots.
+priv fn parse_name(b: [u8], mut at: u64) -> str fails { TomlError } {
+    let out = ""
+    loop {
+        skip_blank(b, mut at)
+        if at < b.len() && (b[at] == '"' || b[at] == '\'') {
+            out.push(parse_text(b, mut at)?)
+        } else {
+            let from = at
+            while at < b.len() && bare_key(b[at]) { at += 1 }
+            if at == from { fail bad(b, at, "expected a key") }
+            out.push(lossy(b[from..at]))
+        }
+        skip_blank(b, mut at)
+        if at >= b.len() || b[at] != '.' { return out }
+        out.push(".")
+        at += 1
+    }
+}
+
+priv fn parse_value(b: [u8], mut at: u64) -> Value fails { TomlError } {
+    if at >= b.len() || b[at] == '\n' { fail bad(b, at, "expected a value") }
+    let c = b[at]
+    if c == '"' || c == '\'' { return .Text(parse_text(b, mut at)?) }
+    if c == '[' {
+        at += 1
+        let items: Vec<str> = []
+        let texts = true
+        loop {
+            skip_space(b, mut at)
+            if at >= b.len() { fail bad(b, at, "unfinished list") }
+            if b[at] == ']' {
+                at += 1
+                return if texts { .Texts(items) } else { .Other }
+            }
+            match parse_value(b, mut at)? {
+                .Text(t) => items.push(t.clone()),
+                _ => texts = false,
+            }
+            skip_space(b, mut at)
+            if at < b.len() && b[at] == ',' { at += 1 } else if at >= b.len() || b[at] != ']' { fail bad(b, at, "expected , or ] in a list") }
+        }
+    }
+    let from = at
+    while at < b.len() && !std.bytes.is_space(b[at]) && b[at] != ',' && b[at] != ']' && b[at] != '#' { at += 1 }
+    let word = lossy(b[from..at])
+    if word == "true" { return .Bool(true) }
+    if word == "false" { return .Bool(false) }
+    let n = std.num.parse_f64(word.replace("_", "")) catch { std.Malformed { .. } => fail bad(b, from, "can't read the value '$word'") }
+    .Number(n)
+}
+
+pub fn parse_toml(text: str) -> Toml fails { TomlError } {
+    let b = std.bytes.of_str(text)
+    let doc = Toml { entries: [], tables: [] }
+    let table = ""
+    let at: u64 = 0
+    loop {
+        skip_space(b, mut at)
+        if at >= b.len() { return doc }
+        if b[at] == '[' {
+            at += 1
+            table = parse_name(b, mut at)?
+            if at >= b.len() || b[at] != ']' { fail bad(b, at, "expected ] after a table's name") }
+            at += 1
+            end_line(b, mut at)?
+            for t in doc.tables {
+                if t.0 == table { fail bad(b, at, "table [$table] appears twice") }
+            }
+            doc.tables.push((table.clone(), at))
+            continue
+        }
+        let key = parse_name(b, mut at)?
+        if at >= b.len() || b[at] != '=' { fail bad(b, at, "expected = after '$key'") }
+        at += 1
+        skip_blank(b, mut at)
+        let from = at
+        let value = parse_value(b, mut at)?
+        let to = at
+        end_line(b, mut at)?
+        for e in doc.entries {
+            if e.table == table && e.key == key { fail bad(b, from, "'$key' appears twice") }
+        }
+        doc.entries.push(Entry { table: table.clone(), key, value, from, to })
+    }
+}
+
+/// `text` with `key` in `table` set to `value`, which is already in TOML.
+pub fn with_value(text: str, table: str, key: str, value: str) -> str fails { TomlError } {
+    let doc = parse_toml(text)?
+    let b = std.bytes.of_str(text)
+    let last: Option<u64> = .None
+    for t in doc.tables {
+        if t.0 == table { last = .Some(t.1) }
+    }
+    for e in doc.entries {
+        if e.table != table { continue }
+        if e.key == key {
+            let out = text[..e.from].clone()
+            out.push(value)
+            out.push(text[e.to..])
+            return out
+        }
+        last = .Some(std.bytes.find_byte(b, e.to, b.len(), '\n'))
+    }
+    if last is .Some(at) {
+        let out = text[..at].clone()
+        out.push("\n$key = $value")
+        out.push(text[at..])
+        return out
+    }
+    let out = text.clone()
+    if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+    out.push("\n[$table]\n$key = $value\n")
+    out
+}
+
+test "values, comments and tables" {
+    let d = parse_toml("a = 1 # one\n[t]\nb = \"x#\\n\" \nc = [ 'p', \"q\", # z\n ]\nd = false\n[u.v]\n\"e f\" = 2.5\n")?
+    assert d.entries.len() == 5
+    assert match d.entries[0].value { .Number(n) => n == 1.0, _ => false }
+    assert match d.entries[1].value { .Text(t) => t == "x#\n", _ => false }
+    assert match d.entries[2].value { .Texts(v) => v == ["p", "q"], _ => false }
+    assert d.entries[3].value is .Bool(false)
+    assert d.entries[4].table == "u.v" && d.entries[4].key == "e f"
+}
+
+priv fn toml_fault(text: str) -> str {
+    try { let _ = parse_toml(text)?; "" } catch { TomlError { message } => message }
+}
+
+test "faults say where they are" {
+    assert toml_fault("a = 1\nb 2\n") == "line 2: expected = after 'b'"
+    assert toml_fault("a = \"x\n") == "line 1: unfinished string"
+    assert toml_fault("a = 1\na = 2\n") == "line 2: 'a' appears twice"
+}
+
+test "setting a value keeps everything else" {
+    let t = "# top\n[g]\nx = 1  # keep\ny = [\"a\",\n \"b\"]\n\n[h]\nz = 2"
+    assert with_value(t, "g", "x", "5")? == t.replace("x = 1", "x = 5")
+    assert with_value(t, "g", "y", "[]")? == t.replace("[\"a\",\n \"b\"]", "[]")
+    assert with_value(t, "g", "n", "true")? == t.replace("\"b\"]", "\"b\"]\nn = true")
+    assert with_value(t, "h", "n", "3")? == "$t\nn = 3"
+    assert with_value(t, "k", "n", "3")? == "$t\n\n[k]\nn = 3\n"
+}

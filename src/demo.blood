@@ -1,0 +1,256 @@
+/// A made-up machine for `--demo` and the tests: always the same, and nothing is read or sent.
+namespace nattop
+
+const GIB: u64 = 1073741824
+const MIB: u64 = 1048576
+
+priv fn wave(t: u64, period: f64, phase: f64) -> f64 { ((t.to_f64() / period + phase).sin() + 1.0) / 2.0 }
+
+/// An ordinary process; what's special about it is set afterwards.
+pub fn demo_proc(pid: i32, ppid: i32, comm: str, argv0: str, args: str, mib: u64) -> Proc {
+    Proc {
+        pid,
+        ppid,
+        tgid: pid,
+        uid: 1000,
+        user: "user",
+        start: 10000,
+        rss: mib * MIB,
+        mem_pct: percent_of(mib * MIB, 31 * GIB),
+        comm: comm.clone(),
+        argv0: argv0.clone(),
+        args: args.clone(),
+        has_io: true,
+        ioprio: .Some(IoPrio { class: .Auto, level: 4 }),
+        gpu_pct: .Some(0.0),
+        mine: true,
+    }
+}
+
+priv fn demo_root(pid: i32, ppid: i32, comm: str, argv0: str, args: str, mib: u64) -> Proc {
+    let p = demo_proc(pid, ppid, comm, argv0, args, mib)
+    p.uid = 0
+    p.user = "root"
+    p.mine = false
+    if argv0.is_empty() {
+        p.kind = .Kernel
+        p.has_io = false
+        p.ioprio = .None
+    }
+    p
+}
+
+priv fn demo_procs(t: u64) -> Vec<Proc> {
+    let v: Vec<Proc> = []
+    let p = demo_root(1, 0, "init", "/sbin/init", "", 2)
+    p.ticks = 570
+    v.push(move p)
+    v.push(demo_root(2, 0, "kthreadd", "", "", 0))
+    p = demo_root(14, 2, "kworker/0:1-events", "", "", 0)
+    p.state = 'I'
+    v.push(move p)
+    v.push(demo_root(463, 1, "supervisor", "supervisor", "--system --from-init", 3))
+    v.push(demo_root(497, 463, "udevd", "/usr/bin/udevd", "", 7))
+    p = demo_proc(1028, 463, "niri", "niri", "--session", 177)
+    p.state = if t % 3 == 0 { 'R' } else { 'S' }
+    p.cpu_pct = 8.0 + 12.0 * wave(t, 7.0, 0.0)
+    p.ticks = 8_000_000 + t * 100
+    p.threads = 12
+    p.gpu_pct = .Some(6.0 + 10.0 * wave(t, 5.0, 1.0))
+    p.gpu_mem = 560 * MIB
+    v.push(move p)
+    p = demo_proc(25488, 1028, "firefox", "/usr/lib/firefox/firefox", "--profile /home/alex/.mozilla/firefox/example.default", 743)
+    p.cpu_pct = 3.0 + 30.0 * wave(t, 4.0, 2.0)
+    p.ticks = 941_700
+    p.threads = 96
+    p.io_read = 120_000.0 * wave(t, 3.0, 0.0)
+    p.io_write = 2_400_000.0 * wave(t, 6.0, 1.0)
+    p.gpu_pct = .Some(2.0 + 6.0 * wave(t, 4.0, 0.0))
+    p.gpu_mem = 210 * MIB
+    v.push(move p)
+    p = demo_proc(25687, 25488, "Isolated Web Co", "/usr/lib/firefox/firefox", "-contentproc -isForBrowser -prefsHandle 0:36477", 247)
+    p.cpu_pct = 1.0 + 4.0 * wave(t, 3.0, 1.0)
+    p.ticks = 19_900
+    v.push(move p)
+    p = demo_proc(1150, 1028, "pipewire", "/usr/bin/pipewire", "", 16)
+    p.nice = -11
+    p.priority = 9
+    p.cpu_pct = 0.4
+    p.ticks = 329_700
+    v.push(move p)
+    p = demo_proc(30498, 1028, "terminal", "terminal", "", 82)
+    p.cpu_pct = 0.5
+    v.push(move p)
+    p = demo_proc(30510, 30498, "fish", "/usr/bin/fish", "", 9)
+    p.tty = true
+    v.push(move p)
+    p = demo_proc(32036, 30510, "nattop", "nattop", "--demo", 12)
+    p.state = 'R'
+    p.cpu_pct = 0.3
+    p.tty = true
+    p.change = if t < 3 { .New } else { .None }
+    v.push(move p)
+    p = demo_proc(31000, 30510, "cargo", "/usr/bin/cargo", "build --release", 1200)
+    p.state = 'D'
+    p.cpu_pct = 90.0 + 200.0 * wave(t, 5.0, 0.5)
+    p.io_read = 40_000_000.0 * wave(t, 5.0, 0.0)
+    p.io_write = 15_000_000.0 * wave(t, 4.0, 2.0)
+    p.nice = 10
+    p.priority = 30
+    p.ioprio = .Some(IoPrio { class: .Idle, level: 7 })
+    v.push(move p)
+    p = demo_proc(31010, 31000, "defunct-helper", "", "", 0)
+    p.state = 'Z'
+    v.push(move p)
+    p = demo_proc(31020, 30510, "vim", "vim", "notes.md", 14)
+    p.state = 'T'
+    v.push(move p)
+    p = demo_root(956, 1, "avahi-daemon", "avahi-daemon: running [unix.local]", "", 0)
+    p.user = "avahi"
+    p.uid = 970
+    v.push(move p)
+    v
+}
+
+priv fn demo_iface(name: str, kind: IfKind, rx: f64, tx: f64, rx_mib: u64, tx_mib: u64, addr: str) -> Iface {
+    Iface {
+        name: name.clone(),
+        kind,
+        up: true,
+        rx_bps: rx,
+        tx_bps: tx,
+        rx_total: rx_mib * MIB,
+        tx_total: tx_mib * MIB,
+        addrs: [addr.clone()],
+    }
+}
+
+priv fn demo_socket(udp: bool, local: str, local_port: u64, remote: str, remote_port: u64, state: str, pid: i32, process: str) -> Socket {
+    Socket {
+        udp,
+        local: local.clone(),
+        local_port,
+        remote: remote.clone(),
+        remote_port,
+        has_remote: remote_port > 0,
+        state: state.clone(),
+        uid: 1000,
+        inode: pid.to_u64(),
+        pid,
+        process: process.clone(),
+    }
+}
+
+pub fn Machine.demo() -> Machine {
+    let m = Machine {
+        cpu: Cpu.empty(),
+        procs: Procs.empty(),
+        disks: Disks.empty(),
+        mounts: [
+            Mount { device: "/dev/nvme0n1p2", path: "/", fs: "btrfs", total: 950 * GIB, used: 410 * GIB, avail: 530 * GIB },
+            Mount { device: "/dev/nvme0n1p1", path: "/boot", fs: "vfat", total: GIB, used: 180 * MIB, avail: 820 * MIB },
+        ],
+        net: Net.empty(),
+        sockets: Sockets.empty(),
+        gpu: Gpu.none(),
+        sensors: Sensors.empty(),
+        buf: Scratch.new(),
+        other: Scratch.new(),
+        dir: [],
+        load: [0.42, 0.38, 0.30],
+        boot_time: 1_796_000_339,
+        hostname: "demo",
+        kernel: "6.0.0-demo",
+    }
+    m.cpu.model = "Demo CPU 16-core"
+    m.cpu.running = 2
+    m.cpu.blocked = 1
+    for i in 0..16 { m.cpu.freqs.push(800 + i * 197 % 3000) }
+    m.sockets.partial = true
+    m.sockets.list = [
+        demo_socket(false, "192.168.1.23", 51234, "140.82.112.3", 443, "connected", 25488, "firefox"),
+        demo_socket(false, "192.168.1.23", 51240, "151.101.1.69", 443, "connected", 25488, "firefox"),
+        demo_socket(false, "127.0.0.1", 41367, "", 0, "listening", 30498, "terminal"),
+        demo_socket(true, "*", 5353, "", 0, "open", 956, "avahi-daemon"),
+        demo_socket(false, "192.168.1.23", 44100, "1.1.1.1", 853, "time-wait", 31000, "cargo"),
+    ]
+    m.gpu.found = true
+    m.gpu.name = "Demo GPU"
+    m.gpu.driver = "xe"
+    m.gpu.mhz = .Some(900)
+    m.gpu.max_mhz = .Some(2500)
+    m.sensors.temps = [
+        Temp { chip: "coretemp", label: "Package id 0", high: .Some(100.0), crit: .Some(110.0) },
+        Temp { chip: "nvme", label: "Composite", celsius: 41.0, high: .Some(84.0), crit: .Some(90.0) },
+    ]
+    m.sensors.battery = Battery {
+        found: true,
+        percent: 87.0,
+        status: "Discharging",
+        watts: .Some(12.4),
+        health: .Some(94.0),
+        cycles: 112,
+        time_left: .Some(5 * 3600 + 1200),
+        charge_limit: .Some(80),
+    }
+    m.sensors.cpu = .Some(Pressure { some: Stall { avg10: 1.2, avg60: 0.6, avg300: 0.2 } })
+    m.sensors.memory = .Some(Pressure { some: Stall {}, full: .Some(Stall {}) })
+    m.sensors.io = .Some(Pressure { some: Stall { avg10: 4.5, avg60: 2.0, avg300: 0.8 }, full: .Some(Stall { avg10: 3.1, avg60: 1.0, avg300: 0.3 }) })
+    m
+}
+
+/// Moves the made-up machine to its state at time `t`.
+pub fn Machine.demo_sample(mut m: Machine, t: u64) {
+    m.procs.fill(demo_procs(t))
+    m.procs.tasks = Tasks { processes: m.procs.list.len(), threads: 3049, kernel: 376 }
+    m.cpu.cores.clear()
+    let total = 0.0
+    for i in 0..16 {
+        let n = i.to_f64()
+        let v = std.num.min(std.f64.pow(100.0 * wave(t, 3.0 + n * 0.3, n), 1.2), 100.0) * 0.6
+        m.cpu.cores.push(v)
+        total += v / 16.0
+    }
+    m.cpu.total = total
+    m.cpu.user = total * 0.7
+    m.cpu.system = total * 0.25
+    m.cpu.iowait = total * 0.05
+    m.mem = Mem {
+        total: 31 * GIB,
+        used: 13 * GIB + (wave(t, 9.0, 0.0) * GIB.to_f64()).to_u64(),
+        buffers: 400 * MIB,
+        cache: 9 * GIB,
+        shared: 900 * MIB,
+        available: 16 * GIB,
+        swap_total: 8 * GIB,
+        swap_used: 300 * MIB,
+        zswap: 60 * MIB,
+        zswapped: 300 * MIB,
+    }
+    m.uptime = 3.0 * 86400.0 + 4.0 * 3600.0 + t.to_f64()
+    m.disks.list = [Disk {
+        name: "nvme0n1",
+        model: "Demo NVMe 1TB",
+        size: 1000 * GIB,
+        read_bps: 40_000_000.0 * wave(t, 5.0, 0.0),
+        write_bps: 17_000_000.0 * wave(t, 4.0, 2.0),
+        busy: 30.0 * wave(t, 5.0, 0.0),
+    }]
+    let wifi = demo_iface("wlan0", .Wifi, 2_000_000.0 * wave(t, 3.0, 0.0), 180_000.0 * wave(t, 2.0, 1.0), 12 * 1024, 1024, "192.168.1.23")
+    wifi.drops = 3
+    wifi.wifi = .Some((82, -52))
+    m.net.ifaces = [
+        wifi,
+        demo_iface("tailscale0", .Vpn, 1200.0, 800.0, 300, 120, "100.64.0.7"),
+        demo_iface("lo", .Loopback, 300.0, 300.0, 50, 50, "127.0.0.1"),
+    ]
+    m.sockets.ready = true
+    m.gpu.busy = 10.0 + 20.0 * wave(t, 5.0, 1.0)
+    m.gpu.engines = [
+        Engine { name: "3D / render", pct: 8.0 + 16.0 * wave(t, 5.0, 1.0) },
+        Engine { name: "Video decode" },
+        Engine { name: "Copy (blitter)", pct: 0.4 },
+    ]
+    m.sensors.temps[0].celsius = 48.0 + 10.0 * wave(t, 6.0, 0.0)
+    m.sensors.cpu_temp = .Some(m.sensors.temps[0].celsius)
+}

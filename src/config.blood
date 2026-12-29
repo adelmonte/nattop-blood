@@ -1,0 +1,258 @@
+/// Settings, from `~/.config/nattop/config.toml`.
+namespace nattop
+
+@derive(Copy, Eq)
+pub enum GraphMode { Full, Compact, Off }
+
+pub fn GraphMode.key(m: GraphMode) -> str {
+    match m {
+        .Full => "full",
+        .Compact => "compact",
+        .Off => "off",
+    }
+}
+
+/// How one process table is set up.
+pub struct TableConfig {
+    pub section: str
+    pub columns: Vec<str>
+    pub sort: str
+    pub descending: bool = true
+    pub tree: bool = false
+}
+
+pub struct Config {
+    pub mouse: bool = true
+    pub interval: f64 = 1.0
+    pub graphs: GraphMode = .Full
+    pub pixel_graphs: bool = true
+    /// Seconds that new and exited processes stay highlighted.
+    pub highlight: u64 = 5
+    pub confirm_signals: bool = true
+    pub normalize_cpu: bool = true
+    pub hide_kernel_threads: bool = true
+    pub hide_threads: bool = true
+    pub full_path: bool = false
+    pub highlight_mine: bool = true
+    pub tables: Vec<TableConfig>
+    pub theme: Theme = Theme {}
+    pub keys: Vec<(str, Vec<str>)>
+}
+
+pub fn Config.new() -> Config {
+    Config {
+        tables: [
+            TableConfig {
+                section: "processes",
+                columns: ["cpu_time", "pid", "state", "nice", "priority", "memory", "user", "cpu", "mem", "command"],
+                sort: "cpu",
+            },
+            TableConfig {
+                section: "disk",
+                columns: ["pid", "user", "io_priority", "read", "write", "io", "io_wait", "command"],
+                sort: "io",
+            },
+            TableConfig { section: "gpu", columns: ["pid", "user", "gpu", "gpu_mem", "cpu", "memory", "command"], sort: "gpu" },
+        ],
+        keys: [],
+    }
+}
+
+priv fn wrong(e: Entry, want: str) -> TomlError { TomlError { message: "${e.table}.${e.key}: expected $want" } }
+priv fn unknown(e: Entry) -> TomlError {
+    TomlError { message: if e.table.is_empty() { "unknown setting '${e.key}'" } else { "unknown setting '${e.key}' in [${e.table}]" } }
+}
+
+priv fn want_bool(e: Entry) -> bool fails { TomlError } {
+    match e.value {
+        .Bool(on) => on,
+        _ => fail wrong(e, "true or false"),
+    }
+}
+
+priv fn want_number(e: Entry) -> f64 fails { TomlError } {
+    match e.value {
+        .Number(n) => n,
+        _ => fail wrong(e, "a number"),
+    }
+}
+
+priv fn want_text(e: Entry) -> str fails { TomlError } {
+    match e.value {
+        .Text(t) => t.clone(),
+        _ => fail wrong(e, "text in quotes"),
+    }
+}
+
+priv fn want_texts(e: Entry) -> Vec<str> fails { TomlError } {
+    match e.value {
+        .Texts(v) => v.clone(),
+        _ => fail wrong(e, "a list of texts"),
+    }
+}
+
+priv fn set_general(mut c: Config, e: Entry) fails { TomlError } {
+    match e.key {
+        "mouse" => c.mouse = want_bool(e)?,
+        "interval" => c.interval = want_number(e)?,
+        "graphs" => c.graphs = match want_text(e)? {
+            "full" => GraphMode.Full,
+            "compact" => GraphMode.Compact,
+            "off" => GraphMode.Off,
+            _ => fail wrong(e, "\"full\", \"compact\" or \"off\""),
+        },
+        "pixel_graphs" => c.pixel_graphs = want_bool(e)?,
+        "highlight_changes" => c.highlight = want_number(e)?.to_u64(),
+        "confirm_signals" => c.confirm_signals = want_bool(e)?,
+        _ => fail unknown(e),
+    }
+}
+
+priv fn set_display(mut c: Config, e: Entry) fails { TomlError } {
+    let on = want_bool(e)?
+    match e.key {
+        "normalize_cpu" => c.normalize_cpu = on,
+        "hide_kernel_threads" => c.hide_kernel_threads = on,
+        "hide_threads" => c.hide_threads = on,
+        "full_path" => c.full_path = on,
+        "highlight_mine" => c.highlight_mine = on,
+        _ => fail unknown(e),
+    }
+}
+
+priv fn set_table(mut t: TableConfig, e: Entry) fails { TomlError } {
+    match e.key {
+        "columns" => t.columns = want_texts(e)?,
+        "sort" => t.sort = want_text(e)?,
+        "descending" => t.descending = want_bool(e)?,
+        "tree" => t.tree = want_bool(e)?,
+        _ => fail unknown(e),
+    }
+}
+
+priv fn set_theme(mut t: Theme, e: Entry, mut warnings: Vec<str>) fails { TomlError } {
+    let text = want_text(e)?
+    if e.key == "preset" {
+        if text == "mono" { t.mono = true } else if text != "dark" { warnings.push("[theme] unknown preset '$text', using 'dark'") }
+        return
+    }
+    let color = parse_color(text)
+    let c = color ?? RESET
+    let known = color is .Some(_)
+    match e.key {
+        "accent" => if known { t.accent = c },
+        "fg" => if known { t.fg = c },
+        "dim" => if known { t.dim = c },
+        "border" => if known { t.border = c },
+        "selection" => if known { t.selection = c },
+        "ok" => if known { t.ok = c },
+        "warn" => if known { t.warn = c },
+        "error" => if known { t.error = c },
+        "info" => if known { t.info = c },
+        _ => fail unknown(e),
+    }
+    if !known { warnings.push("[theme] ${e.key}: can't parse colour '$text'") }
+}
+
+pub fn parse_config(text: str, mut warnings: Vec<str>) -> Config fails { TomlError } {
+    let c = Config.new()
+    for e in parse_toml(text)?.entries {
+        match e.table {
+            "general" => set_general(mut c, e)?,
+            "display" => set_display(mut c, e)?,
+            "processes" => set_table(mut c.tables[0], e)?,
+            "disk" => set_table(mut c.tables[1], e)?,
+            "gpu" => set_table(mut c.tables[2], e)?,
+            "theme" => set_theme(mut c.theme, e, mut warnings)?,
+            "keys" => c.keys.push((e.key.clone(), want_texts(e)?)),
+            _ => fail unknown(e),
+        }
+    }
+    c
+}
+
+/// `~/.config/nattop/config.toml`
+pub fn default_config_path() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if !base.starts_with("/") { base = "${std.sys.Env.var("HOME") ?? "."}/.config" }
+    "$base/nattop/config.toml"
+}
+
+/// Makes the folders that `path` is in.
+pub fn make_dirs(path: str) needs { C } {
+    let b = std.bytes.of_str(path)
+    for i in 1..b.len() {
+        if b[i] == '/' { let _ = try C.mkdirat(AT_FDCWD, c_string(b.view_of()[0..i]), 0o755) }
+    }
+}
+
+/// Reads the settings, writing the commented defaults first when there's no file. A broken file is
+/// told about, and the defaults are used.
+pub fn load_config(path: str, mut warnings: Vec<str>) -> Config needs { C } {
+    if !exists(path) {
+        make_dirs(path)
+        write_file(path, DEFAULT_TOML) catch {
+            std.os.Errno { code } => warnings.push("could not write default config $path: ${os_error(code)}"),
+        }
+    }
+    let s = Scratch.new()
+    if !s.load(path) {
+        warnings.push("could not read $path")
+        return Config.new()
+    }
+    parse_config(s.text(), mut warnings) catch {
+        TomlError { message } => {
+            warnings.push("$path: $message — using defaults")
+            Config.new()
+        },
+    }
+}
+
+/// Changes one setting in the file, by way of a new file put in its place.
+pub fn save_setting(path: str, table: str, key: str, value: str) needs { C } fails { TomlError } {
+    let s = Scratch.new()
+    let text = if s.load(path) { s.text() } else { "" }
+    let out = with_value(text, table, key, value)?
+    // Writes through a link, so that a config kept elsewhere stays there.
+    let real = path.clone()
+    if read_link(path) is .Some(to) {
+        real = if to.starts_with("/") { to.clone() } else { std.path.join(std.path.parent(path) ?? ".", to) }
+    }
+    let tmp = "$real.tmp~"
+    try {
+        write_file(tmp, out)?
+        let _ = C.renameat(AT_FDCWD, c_string(tmp), AT_FDCWD, c_string(real))?
+    } catch {
+        std.os.Errno { code } => fail TomlError { message: os_error(code) },
+    }
+}
+
+test "the default file says what the defaults are" {
+    let w: Vec<str> = []
+    let c = parse_config(DEFAULT_TOML, mut w)?
+    let d = Config.new()
+    assert w.is_empty() && c.keys.is_empty()
+    assert c.mouse == d.mouse && c.interval == d.interval && c.graphs is .Full && c.highlight == d.highlight
+    assert c.normalize_cpu && c.hide_kernel_threads && c.hide_threads && !c.full_path && c.highlight_mine
+    for i in 0..3 {
+        assert c.tables[i].columns == d.tables[i].columns && c.tables[i].sort == d.tables[i].sort
+        let _ = parse_columns(c.tables[i].columns, "t", mut w)
+        assert w.is_empty()
+    }
+}
+
+priv fn config_fault(text: str) -> str {
+    let w: Vec<str> = []
+    try { let _ = parse_config(text, mut w)?; "" } catch { TomlError { message } => message }
+}
+
+test "settings, and mistakes in them" {
+    let w: Vec<str> = []
+    let c = parse_config("[general]\nmouse = false\ninterval = 2\n[theme]\naccent = \"#ff0000\"\ndim = \"mud\"\n[keys]\nup = [\"w\"]\n", mut w)?
+    assert !c.mouse && c.interval == 2.0 && c.hide_threads
+    assert c.theme.accent == RGB + 0xff0000 && c.theme.dim == GRAY
+    assert w == ["[theme] dim: can't parse colour 'mud'"]
+    assert c.keys[0].0 == "up"
+    assert config_fault("[general]\nbogus = 1\n") == "unknown setting 'bogus' in [general]"
+    assert config_fault("[general]\nmouse = 1\n") == "general.mouse: expected true or false"
+}

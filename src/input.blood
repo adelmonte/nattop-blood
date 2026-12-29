@@ -1,0 +1,162 @@
+/// A line of text being typed, and the command palette that filters by one.
+namespace nattop
+
+pub struct TextInput {
+    chars: Vec<u32>
+    cursor: u64 = 0
+    pub placeholder: str = ""
+}
+
+pub enum Typed { Changed, Moved, Submit, Cancel, Ignored }
+
+pub fn TextInput.new(placeholder: str) -> TextInput { TextInput { chars: [], placeholder: placeholder.clone() } }
+
+pub fn TextInput.value(i: TextInput) -> str {
+    let s = ""
+    for c in i.chars { let _ = std.text.push_scalar(mut s, c) }
+    s
+}
+
+pub fn TextInput.is_empty(i: TextInput) -> bool { i.chars.is_empty() }
+
+pub fn TextInput.insert(mut i: TextInput, text: str) {
+    for c in text.chars() {
+        let code: u32 = c
+        if code < 0x20 || code == 0x7f { continue }
+        let _ = try i.chars.insert(i.cursor, code)
+        i.cursor += 1
+    }
+}
+
+priv fn TextInput.cut(mut i: TextInput, from: u64) -> Typed {
+    while i.cursor > from {
+        i.cursor -= 1
+        let _ = try i.chars.remove(i.cursor)
+    }
+    .Changed
+}
+
+priv fn TextInput.go(mut i: TextInput, to: u64) -> Typed {
+    i.cursor = std.num.min(to, i.chars.len())
+    .Moved
+}
+
+/// Handles a key as a shell would: C-a and C-e, C-u to the start, C-w a word.
+pub fn TextInput.key(mut i: TextInput, k: Key) -> Typed {
+    if k.mods & CTRL != 0 && k.code < 128 {
+        match k.code {
+            'c' => return .Cancel,
+            'a' => return i.go(0),
+            'e' => return i.go(i.chars.len()),
+            'u' => return i.cut(0),
+            'w' => {
+                let from = i.cursor
+                while from > 0 && i.chars[from - 1] == ' ' { from -= 1 }
+                while from > 0 && i.chars[from - 1] != ' ' { from -= 1 }
+                return i.cut(from)
+            },
+            _ => return .Ignored,
+        }
+    }
+    match k.code {
+        K_ENTER => .Submit,
+        K_ESC => .Cancel,
+        K_BACKSPACE => if i.cursor > 0 { i.cut(i.cursor - 1) } else { .Ignored },
+        K_DELETE => {
+            if i.cursor >= i.chars.len() { return .Ignored }
+            let _ = try i.chars.remove(i.cursor)
+            .Changed
+        },
+        K_LEFT => if i.cursor > 0 { i.go(i.cursor - 1) } else { .Ignored },
+        K_RIGHT => if i.cursor < i.chars.len() { i.go(i.cursor + 1) } else { .Ignored },
+        K_HOME => i.go(0),
+        K_END => i.go(i.chars.len()),
+        _ => {
+            if k.code >= K_ENTER { return .Ignored }
+            let _ = try i.chars.insert(i.cursor, k.code)
+            i.cursor += 1
+            .Changed
+        },
+    }
+}
+
+/// Puts the cursor at a clicked cell, counted from the left edge.
+pub fn TextInput.click(mut i: TextInput, x: u64) {
+    let w: u64 = 0
+    let at: u64 = 0
+    for c in i.value().chars() {
+        let cw = char_width(c)
+        if w + cw / 2 >= x { break }
+        w += cw
+        at += 1
+    }
+    i.cursor = at
+}
+
+pub fn TextInput.draw(i: TextInput, mut g: Grid, r: Rect, t: Theme, focused: bool) {
+    let before: u64 = 0
+    let n: u64 = 0
+    for c in i.value().chars() {
+        if n < i.cursor { before += char_width(c) }
+        n += 1
+    }
+    // Scrolled so that the cursor stays in view.
+    let offset = less(before, less(std.num.max(r.w, 1), 1))
+    if i.chars.is_empty() {
+        let _ = g.text(r.x, r.y, r.right(), i.placeholder, t.faint())
+    } else {
+        let w: u64 = 0
+        let shown = ""
+        for c in i.value().chars() {
+            if w >= offset { let _ = std.text.push_scalar(mut shown, c) } else { w += char_width(c) }
+        }
+        let _ = g.text(r.x, r.y, r.right(), shown, t.text())
+    }
+    if focused { g.cursor = .Some((r.x + before - offset, r.y)) }
+}
+
+/// How well `needle` matches, lower being better. The letters only have to be there in order, but
+/// whole matches come first.
+pub fn fuzzy_score(needle: str, hay: str) -> Option<u64> {
+    if needle.is_empty() { return .Some(0) }
+    let h = std.text.lower(hay)
+    let n = std.text.lower(needle)
+    if (try h.find(n)) is .Ok(at) { return .Some(at) }
+    let score: u64 = 1000
+    let last: u64 = 0
+    let at: u64 = 0
+    for c in n.chars() {
+        let hit = false
+        while at < h.len() && !hit {
+            let d = std.text.decode_char(h, at)
+            if d.c == c {
+                score += at - last
+                last = at
+                hit = true
+            }
+            at += d.len
+        }
+        if !hit { return .None }
+    }
+    .Some(score)
+}
+
+priv fn edited(text: str, keys: Vec<Key>) -> str {
+    let i = TextInput.new("")
+    i.insert(text)
+    for k in keys { let _ = i.key(k) }
+    i.value()
+}
+
+test "editing a line" {
+    let ctrl_w = Key { code: 'w', mods: CTRL }
+    assert edited("hello world", [ctrl_w]) == "hello "
+    assert edited("hello ", [Key { code: K_HOME }, Key { code: '>' }]) == ">hello "
+    assert edited("hello", [Key { code: K_LEFT }, Key { code: 'u', mods: CTRL }]) == "o"
+    assert edited("ab", [Key { code: K_BACKSPACE }, Key { code: K_BACKSPACE }, Key { code: K_BACKSPACE }]) == ""
+}
+
+test "whole matches come first" {
+    assert (fuzzy_score("scan", "Start scan") ?? 9999) < (fuzzy_score("scan", "Set config alias name") ?? 0)
+    assert fuzzy_score("xyz", "Start scan") is .None
+}

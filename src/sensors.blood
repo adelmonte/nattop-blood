@@ -1,0 +1,232 @@
+/// Temperatures and fans (hwmon), battery and mains (power_supply), and pressure.
+namespace nattop
+
+pub struct Temp {
+    pub chip: str
+    pub label: str
+    pub celsius: f64 = 0.0
+    pub high: Option<f64> = .None
+    pub crit: Option<f64> = .None
+    /// Whether the last reading made sense.
+    pub ok: bool = true
+    fast: bool = false
+    fd: i32 = -1
+}
+
+pub struct Fan {
+    pub chip: str
+    pub label: str
+    pub rpm: u64 = 0
+    fast: bool = false
+    fd: i32 = -1
+}
+
+pub struct Battery {
+    pub found: bool = false
+    pub percent: f64 = 0.0
+    pub status: str = ""
+    /// Positive while discharging, negative while charging.
+    pub watts: Option<f64> = .None
+    pub health: Option<f64> = .None
+    pub cycles: u64 = 0
+    /// Seconds until empty, or until full while charging.
+    pub time_left: Option<u64> = .None
+    pub charge_limit: Option<u64> = .None
+}
+
+pub struct Sensors {
+    pub temps: Vec<Temp>
+    pub fans: Vec<Fan>
+    pub battery: Battery = Battery {}
+    pub on_ac: Option<bool> = .None
+    pub cpu: Option<Pressure> = .None
+    pub memory: Option<Pressure> = .None
+    pub io: Option<Pressure> = .None
+    pub cpu_temp: Option<f64> = .None
+    cpu_fd: i32 = -1
+    chips: Vec<(str, str)>
+    battery_path: str = ""
+    mains_path: str = ""
+    /// Whether every chip's sensors were listed, which only the System tab needs.
+    listed: bool = false
+    next_slow: u64 = 0
+    tick: u64 = 0
+}
+
+pub fn Sensors.empty() -> Sensors { Sensors { temps: [], fans: [], chips: [] } }
+
+/// Chips that answer at once. The others (ACPI, WMI, SMM, drives) can take 10 ms per reading.
+const FAST_CHIPS: [str; 8] = ["coretemp", "k10temp", "zenpower", "cpu_thermal", "soc_thermal", "amdgpu", "xe", "i915"]
+
+priv fn is_fast(chip: str) -> bool {
+    for f in FAST_CHIPS {
+        if f == chip { return true }
+    }
+    false
+}
+
+/// Files called `<kind><id>_input`, by id.
+priv fn inputs(path: str, kind: str) -> Vec<u64> needs { C } {
+    let out: Vec<u64> = []
+    for n in list_dir(path) {
+        if n.starts_with(kind) && n.ends_with("_input") { out.push(leading_number(std.bytes.of_str(n)[kind.len()..])) }
+    }
+    out.sort()
+    out
+}
+
+/// The sensor that stands for the whole CPU: its chip and how its label starts.
+const CPU_SENSORS: [(str, str); 5] = [("coretemp", "Package"), ("k10temp", "Tctl"), ("zenpower", "Tdie"), ("cpu_thermal", ""), ("acpitz", "")]
+
+pub fn Sensors.new(mut buf: Scratch) -> Sensors needs { C } {
+    let s = Sensors.empty()
+    for h in list_dir("/sys/class/hwmon") {
+        let path = "/sys/class/hwmon/$h"
+        s.chips.push((buf.line("$path/name") ?? "hwmon", path))
+    }
+    for want in CPU_SENSORS {
+        for c in s.chips {
+            if s.cpu_fd >= 0 || c.0 != want.0 { continue }
+            for id in inputs(c.1, "temp") {
+                let label = buf.line("${c.1}/temp${id}_label") ?? ""
+                if s.cpu_fd < 0 && label.starts_with(want.1) { s.cpu_fd = open_read("${c.1}/temp${id}_input") }
+            }
+        }
+    }
+    for p in list_dir("/sys/class/power_supply") {
+        let path = "/sys/class/power_supply/$p"
+        let ty = buf.line("$path/type") ?? ""
+        if ty == "Mains" { s.mains_path = path.clone() }
+        if ty == "Battery" && s.battery_path.is_empty() && (buf.line("$path/scope") ?? "") != "Device" { s.battery_path = path.clone() }
+    }
+    s
+}
+
+priv fn millis(b: [u8]) -> f64 {
+    let at: u64 = 0
+    next_signed(b, mut at).to_f64() / 1000.0
+}
+
+priv fn limit(path: str, mut buf: Scratch) -> Option<f64> needs { C } {
+    if !buf.load(path) { return .None }
+    let v = millis(buf.bytes())
+    if v > 0.0 { .Some(v) } else { .None }
+}
+
+priv fn Sensors.list_all(mut s: Sensors, mut buf: Scratch) needs { C } {
+    s.listed = true
+    for fast in [true, false] {
+        for c in s.chips {
+            if is_fast(c.0) != fast { continue }
+            for id in inputs(c.1, "temp") {
+                let base = "${c.1}/temp$id"
+                let label = buf.line("${base}_label") ?? if id == 1 { c.0.clone() } else { "temp$id" }
+                s.temps.push(Temp {
+                    chip: c.0.clone(),
+                    label,
+                    high: limit("${base}_max", mut buf),
+                    crit: limit("${base}_crit", mut buf),
+                    fast,
+                    fd: open_read("${base}_input"),
+                })
+            }
+            for id in inputs(c.1, "fan") {
+                let label = buf.line("${c.1}/fan${id}_label") ?? "Fan $id"
+                s.fans.push(Fan { chip: c.0.clone(), label, fast, fd: open_read("${c.1}/fan${id}_input") })
+            }
+        }
+    }
+}
+
+priv fn Sensors.read_temp(mut s: Sensors, i: u64, mut buf: Scratch) needs { C } {
+    let ok = buf.reload(s.temps[i].fd) && buf.len > 0
+    if ok { s.temps[i].celsius = millis(buf.bytes()) }
+    s.temps[i].ok = ok && s.temps[i].celsius > -40.0 && s.temps[i].celsius < 200.0
+}
+
+priv fn Sensors.read_fan(mut s: Sensors, i: u64, mut buf: Scratch) needs { C } {
+    if buf.reload(s.fans[i].fd) { s.fans[i].rpm = leading_number(buf.bytes()) }
+}
+
+/// `all` is for the System tab; otherwise only what the header and the CPU graph show is read.
+pub fn Sensors.sample(mut s: Sensors, all: bool, mut buf: Scratch) needs { C } {
+    if s.cpu_fd >= 0 {
+        s.cpu_temp = if buf.reload(s.cpu_fd) && buf.len > 0 { .Some(millis(buf.bytes())) } else { .None }
+    }
+    if s.tick % 5 == 0 || (all && !s.listed) { s.read_battery(all, mut buf) }
+    s.tick += 1
+    if !all { return }
+    let first = !s.listed
+    if first { s.list_all(mut buf) }
+    for i in 0..s.temps.len() {
+        if s.temps[i].fast || first { s.read_temp(i, mut buf) }
+    }
+    for i in 0..s.fans.len() {
+        if s.fans[i].fast || first { s.read_fan(i, mut buf) }
+    }
+    // The slow ones take turns, for a few milliseconds each time, so that the screen never waits.
+    let n = s.temps.len() + s.fans.len()
+    let from = now()
+    if !first {
+        for _ in 0..n {
+            let i = s.next_slow % n
+            s.next_slow = i + 1
+            if i < s.temps.len() {
+                if !s.temps[i].fast { s.read_temp(i, mut buf) }
+            } else if !s.fans[i - s.temps.len()].fast {
+                s.read_fan(i - s.temps.len(), mut buf)
+            }
+            if now() - from > 8 * MILLI { break }
+        }
+    }
+    s.cpu = if buf.load("/proc/pressure/cpu") { parse_pressure(buf.bytes()) } else { .None }
+    s.memory = if buf.load("/proc/pressure/memory") { parse_pressure(buf.bytes()) } else { .None }
+    s.io = if buf.load("/proc/pressure/io") { parse_pressure(buf.bytes()) } else { .None }
+}
+
+priv fn Sensors.read_battery(mut s: Sensors, all: bool, mut buf: Scratch) needs { C } {
+    if !s.mains_path.is_empty() && all {
+        s.on_ac = if buf.number("${s.mains_path}/online") is .Some(v) { .Some(v == 1) } else { .None }
+    }
+    let p = s.battery_path.clone()
+    if p.is_empty() { return }
+    let .Some(status) = buf.line("$p/status") else {
+        s.battery = Battery {}
+        return
+    }
+    let b = Battery { found: true, status }
+    // Batteries report either charge (µAh, µA) or energy (µWh, µW).
+    let volts = buf.number("$p/voltage_now")
+    let power = buf.number("$p/power_now")
+    let amps: Option<u64> = if power is .None { buf.number("$p/current_now") } else { .None }
+    let watts: Option<f64> = .None
+    if power is .Some(w) { watts = .Some(w.to_f64() / 1000000.0) }
+    if amps is .Some(a) {
+        if volts is .Some(v) { watts = .Some(a.to_f64() / 1000000.0 * v.to_f64() / 1000000.0) }
+    }
+    let charging = b.status == "Charging"
+    if watts is .Some(w) {
+        if w > 0.05 { b.watts = .Some(if charging { -w } else { w }) }
+    }
+    let kind = "energy"
+    let left = buf.number("$p/energy_now")
+    if left is .None {
+        kind = "charge"
+        left = buf.number("$p/charge_now")
+    }
+    let full = buf.number("$p/${kind}_full")
+    let percent = buf.number("$p/capacity")
+    if percent is .Some(v) { b.percent = v.to_f64() } else { b.percent = percent_of(left ?? 0, full ?? 0) }
+    if all {
+        let rate = power ?? amps ?? 0
+        if rate > 0 && b.status == "Discharging" && left is .Some(_) { b.time_left = .Some((left ?? 0) * 3600 / rate) }
+        if rate > 0 && charging && full is .Some(_) { b.time_left = .Some(less(full ?? 0, left ?? 0) * 3600 / rate) }
+        let design = buf.number("$p/${kind}_full_design") ?? 0
+        if design > 0 && full is .Some(_) { b.health = .Some(percent_of(full ?? 0, design)) }
+        b.cycles = buf.number("$p/cycle_count") ?? 0
+        if buf.number("$p/charge_control_end_threshold") is .Some(v) {
+            if v < 100 { b.charge_limit = .Some(v) }
+        }
+    }
+    s.battery = move b
+}

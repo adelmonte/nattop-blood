@@ -1,0 +1,398 @@
+/// Graphs in pixels through the kitty graphics protocol. Other terminals get them in braille.
+///
+/// Panels hand over what to plot and mark their cells. Whatever is drawn on top of them later, such
+/// as a popup, takes the mark away, and those cells are cut out of the picture. A picture is only
+/// painted and sent when something about it changed.
+namespace nattop
+
+const MARK: u32 = 0x7fffffff
+const ID_BASE: u64 = 0x6e740000
+/// How strong the area under each line is.
+const AREA: f64 = 0.28
+
+pub struct Line {
+    pub values: Vec<f64>
+    pub color: [f32; 3]
+}
+
+struct Plot {
+    r: Rect
+    /// Whether it reaches down to the border below.
+    floor: bool
+    lines: Vec<Line>
+}
+
+@derive(Copy)
+struct Placed {
+    id: u64
+    hash: u64
+}
+
+pub struct Pixels {
+    pub on: bool = false
+    /// The terminal can read a file that's written for it. Over SSH the pixels are sent along.
+    local: bool = false
+    cw: u64 = 0
+    ch: u64 = 0
+    plots: Vec<Plot>
+    placed: Vec<Placed>
+    seq: u64 = 0
+    /// The terminal's 16 colours, so that graphs match the text.
+    palette: Vec<Option<[f32; 3]>>
+}
+
+pub fn Pixels.off() -> Pixels { Pixels { plots: [], placed: [], palette: [] } }
+
+/// Follows a new size of the window, which also takes the pictures off the screen.
+pub fn Pixels.resize(mut p: Pixels, cw: u64, ch: u64) {
+    p.cw = cw
+    p.ch = ch
+    for x in mut p.placed { x.hash = 0 }
+}
+
+pub fn Pixels.active(p: Pixels) -> bool { p.on && p.cw > 0 && p.ch > 0 }
+
+/// The picture covers the inside of a panel and the borders around it. The graph runs from the
+/// middle of one border to the middle of the other, so that it sits on the frame.
+priv fn Plot.image(p: Plot) -> Rect { Rect { x: p.r.x - 1, y: p.r.y, w: p.r.w + 2, h: p.r.h + (if p.floor { 1 } else { 0 }) } }
+
+pub fn Pixels.plot(mut p: Pixels, mut g: Grid, r: Rect, floor: bool, move lines: Vec<Line>) {
+    if r.w == 0 || r.h == 0 || r.x == 0 { return }
+    let x = Plot { r, floor, lines }
+    let img = x.image()
+    if img.right() > g.w || img.bottom() > g.h { return }
+    g.clear(r)
+    g.paint(r, fg(MARK))
+    p.plots.push(move x)
+}
+
+struct Canvas {
+    w: u64
+    h: u64
+    cell_w: u64
+    /// Where the graph starts, from the left and from the bottom, and its size.
+    ox: u64
+    ob: u64
+    pw: u64
+    ph: u64
+    /// Premultiplied.
+    px: Vec<[f32; 4]>
+}
+
+priv fn Canvas.over(mut c: Canvas, x: u64, up: u64, color: [f32; 3], strength: f64) {
+    if strength <= 0.0 || x >= c.pw || up >= c.ph { return }
+    let a = std.num.min(strength, 1.0).to_f32()
+    let i = (c.h - 1 - up - c.ob) * c.w + x + c.ox
+    let k = 1.0 - a
+    for n in 0..3 { c.px[i][n] = color[n] * a + c.px[i][n] * k }
+    c.px[i][3] = a + c.px[i][3] * k
+}
+
+/// How high the line is in every column, or -1 before it starts. There are two values per cell, as
+/// in braille, so both show the same stretch of time.
+priv fn Canvas.heights(c: Canvas, values: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(c.pw)
+    let n = values.len()
+    let step = 2.0 / c.cell_w.to_f64()
+    let top = (c.ph - 1).to_f64()
+    for x in 0..c.pw {
+        let s = n.to_f64() - 1.0 - (c.pw - 1 - x).to_f64() * step
+        if s < 0.0 || n == 0 {
+            out.push(-1.0)
+            continue
+        }
+        let i = s.floor().to_u64()
+        let a = values[std.num.min(i, n - 1)]
+        let b = values[std.num.min(i + 1, n - 1)]
+        out.push(std.f64.clamp(a + (b - a) * (s - i.to_f64()), 0.0, 1.0) * top + 0.5)
+    }
+    out
+}
+
+/// How far a point is from the piece of line between two others.
+priv fn distance(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx = bx - ax
+    let dy = by - ay
+    let t = std.f64.clamp(((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy), 0.0, 1.0)
+    let ex = px - ax - t * dx
+    let ey = py - ay - t * dy
+    (ex * ex + ey * ey).sqrt()
+}
+
+priv fn Canvas.draw(mut c: Canvas, l: Line) {
+    let ys = c.heights(l.values)
+    for x in 0..c.pw {
+        if ys[x] < 0.0 { continue }
+        for up in 0..std.num.min(ys[x].ceil().to_u64(), c.ph) {
+            c.over(x, up, l.color, std.f64.clamp(ys[x] - up.to_f64(), 0.0, 1.0) * AREA)
+        }
+    }
+    let t = std.f64.clamp(c.ph.to_f64() / 50.0, 1.2, 2.2)
+    for x in 0..c.pw {
+        let y = ys[x]
+        if y < 0.0 { continue }
+        let left = if x > 0 { ys[x - 1] } else { -1.0 }
+        let right = if x + 1 < c.pw { ys[x + 1] } else { -1.0 }
+        let lo = y
+        let hi = y
+        for n in [left, right] {
+            if n >= 0.0 {
+                lo = std.num.min(lo, n)
+                hi = std.num.max(hi, n)
+            }
+        }
+        let cx = x.to_f64() + 0.5
+        let from = std.num.max((lo - t - 1.0).floor(), 0.0).to_u64()
+        let to = std.num.min((hi + t + 1.0).ceil().to_u64(), c.ph - 1)
+        for up in from..to + 1 {
+            let py = up.to_f64() + 0.5
+            let d = std.f64.MAX
+            if left >= 0.0 { d = std.num.min(d, distance(cx, py, cx, y, cx - 1.0, left)) }
+            if right >= 0.0 { d = std.num.min(d, distance(cx, py, cx, y, cx + 1.0, right)) }
+            if left < 0.0 && right < 0.0 { d = (py - y).abs() }
+            c.over(x, up, l.color, t / 2.0 + 0.5 - d)
+        }
+    }
+}
+
+priv fn channel(v: f32) -> u8 { std.f32.clamp((v * 255.0).round(), 0.0, 255.0).to_u8() }
+
+priv fn Canvas.rgba(c: Canvas) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(c.px.len() * 4)
+    for p in c.px {
+        for n in 0..3 { out.push(if p[3] > 0.0 { channel(p[n] / p[3]) } else { 0 }) }
+        out.push(channel(p[3]))
+    }
+    out
+}
+
+priv fn mix(mut h: u64, v: u64) { h = (h ^ v).wrapping_mul(0x9e3779b97f4a7c15).rotate_left(29) }
+
+/// Ends a frame: takes the marks off the grid, and sends the pictures that changed.
+pub fn Pixels.finish(mut p: Pixels, mut g: Grid, mut out: std.bytes.Bytes) needs { C } {
+    let plots = std.mem.replace(mut p.plots, [])
+    for slot in 0..plots.len() {
+        let r = plots[slot].r
+        let img = plots[slot].image()
+        let hash: u64 = 1
+        for v in [img.x, img.y, img.w, img.h, p.cw, p.ch] { mix(mut hash, v) }
+        for l in plots[slot].lines {
+            for n in l.color { mix(mut hash, n.to_f64().to_bits()) }
+            for v in l.values { mix(mut hash, v.to_bits()) }
+        }
+        let covered: Vec<Rect> = []
+        for y in img.y..img.bottom() {
+            for x in img.x..img.right() {
+                let c = g.cells[y * g.w + x]
+                let ours = false
+                if r.holds(x, y) {
+                    ours = c.fg == MARK && c.ch == ' '
+                    if ours { g.cells[y * g.w + x] = Cell {} }
+                } else {
+                    // Nothing covers the panel as long as its own border is there.
+                    ours = c.ch == LINE_V || c.ch == LINE_H || c.ch == CORNER_L || c.ch == CORNER_R
+                }
+                if !ours {
+                    covered.push(Rect { x: (x - img.x) * p.cw, y: (y - img.y) * p.ch, w: p.cw, h: p.ch })
+                    mix(mut hash, y * g.w + x)
+                }
+            }
+        }
+        if slot < p.placed.len() && p.placed[slot].hash == hash { continue }
+        let half = if plots[slot].floor { p.ch / 2 } else { 0 }
+        let w = img.w * p.cw
+        let h = img.h * p.ch
+        let c = Canvas { w, h, cell_w: p.cw, ox: p.cw / 2, ob: half, pw: w - p.cw, ph: h - half, px: Vec.filled(w * h, [0.0; 4]) }
+        for l in plots[slot].lines { c.draw(l) }
+        for q in covered {
+            for y in q.y..q.bottom() {
+                for x in q.x..q.right() { c.px[y * w + x] = [0.0; 4] }
+            }
+        }
+        // Two ids take turns: the new picture is there before the old one goes, so nothing blinks.
+        let id = ID_BASE + slot * 2
+        if slot < p.placed.len() && p.placed[slot].id % 2 == 0 { id += 1 }
+        p.send(id, img, w, h, c.rgba(), mut out)
+        if slot < p.placed.len() {
+            push_delete(mut out, p.placed[slot].id)
+            p.placed[slot] = Placed { id, hash }
+        } else {
+            p.placed.push(Placed { id, hash })
+        }
+    }
+    while p.placed.len() > plots.len() {
+        push_delete(mut out, p.placed[p.placed.len() - 1].id)
+        p.placed.truncate(p.placed.len() - 1)
+    }
+}
+
+priv fn push_delete(mut out: std.bytes.Bytes, id: u64) { out.push_str("\u{1b}_Ga=d,d=I,i=$id,q=2\u{1b}\\") }
+
+priv fn Pixels.send(mut p: Pixels, id: u64, r: Rect, w: u64, h: u64, rgba: Vec<u8>, mut out: std.bytes.Bytes) needs { C } {
+    let head = "a=T,f=32,s=$w,v=$h,i=$id,p=1,c=${r.w},r=${r.h},z=-1,C=1,q=2"
+    out.push_str("\u{1b}7")
+    push_goto(mut out, r.x, r.y)
+    let sent = false
+    if p.local {
+        // kitty only reads files that are called this, and deletes them when it's done.
+        p.seq += 1
+        let path = "${if exists("/dev/shm") { "/dev/shm" } else { "/tmp" }}/tty-graphics-protocol-nattop-${C.getpid()}-${p.seq}.rgba"
+        if (try write_file(path, rgba)).is_ok() {
+            out.push_str("\u{1b}_G$head,t=t;${std.enc.base64_str(std.bytes.of_str(path), .Standard)}\u{1b}\\")
+            sent = true
+        }
+    }
+    if !sent {
+        let data = std.bytes.of_str(std.enc.base64_str(rgba, .Standard))
+        let at: u64 = 0
+        while at < data.len() {
+            let to = std.num.min(at + 4096, data.len())
+            let more: u64 = if to < data.len() { 1 } else { 0 }
+            out.push_str(if at == 0 { "\u{1b}_G$head,m=$more;" } else { "\u{1b}_Gm=$more;" })
+            out.push_bytes(data.view_of()[at..to])
+            out.push_str("\u{1b}\\")
+            at = to
+        }
+    }
+    out.push_str("\u{1b}8")
+}
+
+/// Takes every picture away, before leaving.
+pub fn Pixels.clear(mut p: Pixels, mut out: std.bytes.Bytes) {
+    for x in p.placed { push_delete(mut out, x.id) }
+    p.placed.clear()
+}
+
+priv fn hex_rgb(h: u32) -> [f32; 3] {
+    [((h >> 16) & 255).to_f32() / 255.0, ((h >> 8) & 255).to_f32() / 255.0, (h & 255).to_f32() / 255.0]
+}
+
+/// Colours for when the terminal doesn't say what its own are.
+const DEFAULT_RGB: [u32; 16] = [
+    0x6c7086, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xcba6f7, 0x89dceb, 0xcdd6f4,
+    0x6c7086, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xcba6f7, 0x89dceb, 0xcdd6f4,
+]
+
+/// A colour as the terminal shows it.
+pub fn Pixels.rgb(p: Pixels, c: u32) -> [f32; 3] {
+    if c >= RGB { return hex_rgb(c & 0xffffff) }
+    let i = (c & 255).to_u64()
+    if c == RESET { return hex_rgb(0xcdd6f4) }
+    if i < 16 {
+        if i < p.palette.len() {
+            if p.palette[i] is .Some(x) { return x }
+        }
+        return hex_rgb(if c >= INDEXED { 0xcdd6f4 } else { DEFAULT_RGB[i] })
+    }
+    if i >= 232 {
+        let v = (8 + 10 * (i - 232)).to_f32() / 255.0
+        return [v, v, v]
+    }
+    let n = i - 16
+    let out: [f32; 3] = [0.0; 3]
+    let parts = [n / 36, n / 6 % 6, n % 6]
+    for k in 0..3 { out[k] = if parts[k] == 0 { 0.0 } else { (55 + 40 * parts[k]).to_f32() / 255.0 } }
+    out
+}
+
+/// Turns pixels on when the terminal can show them, and asks it for its colours.
+pub fn Pixels.detect(wanted: bool) -> Pixels needs { C, std.sys.Env } {
+    let p = Pixels.off()
+    let term = std.sys.Env.var("TERM") ?? ""
+    let speaks = term.contains("kitty") || set("KITTY_WINDOW_ID") || (std.sys.Env.var("TERM_PROGRAM") ?? "") == "ghostty"
+    // Multiplexers swallow the pictures.
+    p.on = wanted && speaks && !set("TMUX") && !set("STY") && !set("ZELLIJ")
+    p.local = !set("SSH_CONNECTION") && !set("SSH_TTY")
+    if p.on { p.palette = ask_palette() }
+    p
+}
+
+priv fn set(name: str) -> bool needs { std.sys.Env } { !(std.sys.Env.var(name) ?? "").is_empty() }
+
+/// Every terminal answers the question at the end, so that nothing is on its way after that answer.
+priv fn ask_palette() -> Vec<Option<[f32; 3]>> needs { C } {
+    let q = std.bytes.Bytes.new()
+    for i in 0..16 { q.push_str("\u{1b}]4;$i;?\u{1b}\\") }
+    q.push_str("\u{1b}[c")
+    let _ = write_all(1, q.view_of())
+    let got: Vec<u8> = []
+    let until = now() + 300 * MILLI
+    while !answered(got) {
+        let left = less(until, now()) / MILLI
+        let fds: [i32; 2] = [0, 1]
+        let n = C.poll(mut fds, 1, left.to_i32()) catch { std.os.Errno { .. } => 0 }
+        if left == 0 || n <= 0 { break }
+        let part: [u8; 1024] = [0; 1024]
+        let len = C.read(0, mut part) catch { std.os.Errno { .. } => 0 }
+        if len <= 0 { break }
+        got.push_bytes(part[0..len.to_u64()])
+    }
+    parse_palette(got)
+}
+
+priv fn answered(b: [u8]) -> bool {
+    let at = std.bytes.find(b, 0, b.len(), b"\x1b[?")
+    std.bytes.find_byte(b, at, b.len(), 'c') < b.len()
+}
+
+/// Answers look like `ESC ] 4 ; 6 ; rgb:8989/dcdc/ebeb ESC \`.
+priv fn parse_palette(b: [u8]) -> Vec<Option<[f32; 3]>> {
+    let out: Vec<Option<[f32; 3]>> = Vec.filled(16, .None)
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(b, at, b.len(), b"\x1b]4;")
+        if at >= b.len() { return out }
+        at += 4
+        let end = std.bytes.find_byte2(b, at, b.len(), 0x1b, 7)
+        let i = leading_number(b[at..end])
+        let from = std.bytes.find(b, at, end, b";rgb:") + 5
+        if i < 16 && from < end {
+            let c: [f32; 3] = [0.0; 3]
+            let n: u64 = 0
+            for part in lossy(b[from..end]).split("/") {
+                let v = std.num.parse_u64_radix(part, 16) ?? 0
+                if n < 3 && !part.is_empty() && part.len() <= 4 { c[n] = v.to_f32() / ((1 << (4 * part.len())) - 1).to_f32() }
+                n += 1
+            }
+            if n == 3 { out[i] = .Some(c) }
+        }
+        at = end
+    }
+}
+
+test "the terminal's answers about its colours" {
+    let p = Pixels.off()
+    p.palette = parse_palette(b"\x1b]4;6;rgb:7a7a/a2a2/f7f7\x1b\\\x1b]4;5;rgb:ff/9e/64\x07\x1b[?62;22c")
+    assert p.rgb(CYAN) == hex_rgb(0x7aa2f7) && p.rgb(MAGENTA) == hex_rgb(0xff9e64)
+    assert p.rgb(GREEN) == hex_rgb(0xa6e3a1)
+    assert answered(b"\x1b[?62;22c") && !answered(b"\x1b[?62")
+}
+
+test "pictures are sent once, and cut where they're covered" {
+    provide { C } {
+        let p = Pixels.off()
+        p.on = true
+        p.resize(2, 4)
+        let g = Grid.new(5, 3)
+        let out = std.bytes.Bytes.new()
+        for round in 0..3 {
+            g.reset()
+            for x in 0..5 { g.set(x, 2, LINE_H, Style {}) }
+            for y in 0..2 {
+                g.set(0, y, LINE_V, Style {})
+                g.set(4, y, LINE_V, Style {})
+            }
+            if round < 2 { p.plot(mut g, Rect { x: 1, w: 3, h: 2 }, true, [Line { values: Vec.filled(8, 1.0), color: [1.0; 3] }]) }
+            g.set(2, 1, 'x', Style {})
+            out.clear()
+            p.finish(mut g, mut out)
+            let text = out.to_str()?
+            if round == 0 {
+                assert text.contains("s=10,v=12,i=$ID_BASE,p=1,c=5,r=3") && text.contains("\u{1b}[1;1H")
+                assert g.cells[1] == Cell {} && g.cells[7].ch == 'x'
+            }
+            if round == 1 { assert text.is_empty() }
+            if round == 2 { assert text.contains("a=d") }
+        }
+    }
+}

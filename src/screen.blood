@@ -1,0 +1,283 @@
+/// The whole screen: header, graphs, the open tab, the bars and the footer.
+namespace nattop
+
+pub fn App.draw(mut a: App, mut g: Grid) needs { C } {
+    a.mouse.clear()
+    g.reset()
+    let area = g.area()
+    let graph_h: u64 = 0
+    if a.graphs == .Full && area.h >= 30 { graph_h = 6 } else if a.graphs == .Full && area.h >= 18 { graph_h = 5 } else if a.graphs != .Off && area.h >= 10 { graph_h = 1 }
+    let bars: u64 = (if a.search.on { 1 } else { 0 }) + (if a.filter.on || a.user_filter is .Some(_) { 1 } else { 0 })
+    if area.h < graph_h + bars + 5 {
+        let _ = g.text(0, 0, area.w, "nattop needs a taller window", a.theme.warning())
+        return
+    }
+    let body = Rect { y: 1 + graph_h, h: area.h - graph_h - bars - 2, ..area }
+    a.draw_header(mut g, area.row(0))
+    if !a.loaded {
+        draw_empty(mut g, body, a.theme, "Reading /proc…", "")
+    } else {
+        let graphs = Rect { y: 1, h: graph_h, ..area }
+        if graph_h == 1 { a.draw_compact(mut g, graphs) } else if graph_h > 1 { a.draw_graphs(mut g, graphs) }
+        match a.tab {
+            .Processes => a.draw_table(mut g, body, 0),
+            .Disk => a.draw_disk(mut g, body),
+            .Network => a.draw_network(mut g, body),
+            .Gpu => a.draw_gpu(mut g, body),
+            .System => a.draw_system(mut g, body),
+        }
+    }
+    a.draw_bars(mut g, body.bottom())
+    a.draw_footer(mut g, area.row(area.h - 1))
+    a.draw_toasts(mut g, body)
+    a.draw_popup(mut g, area)
+}
+
+/// Nerd Font battery for the charge, in steps of 10%.
+priv fn battery_icon(percent: f64, charging: bool) -> u32 {
+    let codes: [u32; 11] = [0xf089f, 0xf089c, 0xf0086, 0xf0087, 0xf0088, 0xf089d, 0xf0089, 0xf089e, 0xf008a, 0xf008b, 0xf0085]
+    let step = std.f64.clamp((percent / 10.0).round(), 0.0, 10.0).to_u64()
+    if charging { return codes[step] }
+    if percent < 10.0 { 0xf0083 } else if step == 10 { 0xf0079 } else { 0xf007a + step.to_u32() - 1 }
+}
+
+/// What the header says on the right, the most important first.
+priv fn App.status(a: App) -> Vec<Vec<Span>> {
+    let t = a.theme
+    let v: Vec<Vec<Span>> = []
+    if a.demo { v.push([span(" DEMO ", Style { attr: REVERSE })]) }
+    if a.paused { v.push([span(" PAUSED ", t.warning().with(REVERSE))]) }
+    if !a.loaded { return v }
+    // The load of the last minute as a share of the CPU threads: past 100% work is queueing. The
+    // arrow says where it's going, compared with the last 15 minutes.
+    let l = a.m.load
+    let share = l[0] / a.cores().to_f64() * 100.0
+    let load: Vec<Span> = [span("load ", t.faint()), span("${fixed(share, 0)}%", if share > 100.0 { t.bad() } else if share > 70.0 { t.warning() } else { t.text() })]
+    if l[0] > l[2] * 1.15 + 0.1 { load.push(span(" ↑", t.faint())) } else if l[0] < l[2] * 0.85 - 0.1 { load.push(span(" ↓", t.faint())) }
+    v.push(move load)
+    let b = a.m.sensors.battery.clone()
+    if b.found {
+        let text = ""
+        let _ = std.text.push_scalar(mut text, battery_icon(b.percent, b.status == "Charging"))
+        text.push(" ${fixed(b.percent, 0)}%")
+        let charge: Vec<Span> = [span(text, if b.percent < 15.0 { t.bad() } else if b.percent < 30.0 { t.warning() } else { t.text() })]
+        if b.watts is .Some(w) { charge.push(span(" ${fixed(w.abs(), 1)}W", t.faint())) }
+        v.push(move charge)
+    }
+    v.push([span("${a.m.procs.tasks.processes}", t.text()), span(" tasks ", t.faint()), span("${a.m.cpu.running}", t.text()), span(" running", t.faint())])
+    v.push([span("up ", t.faint()), span(duration(a.m.uptime.to_u64()), t.text())])
+    v
+}
+
+priv fn App.draw_header(mut a: App, mut g: Grid, r: Rect) {
+    let t = a.theme
+    let tabs_w: u64 = 2
+    for x in TABS { tabs_w += width(x.1) + 3 }
+    let groups = a.status()
+    loop {
+        let need = tabs_w
+        for x in groups { need += line_width(x) + 3 }
+        if need <= r.w || groups.is_empty() { break }
+        groups.truncate(groups.len() - 1)
+    }
+    let badges = (if a.demo { 1 } else { 0 }) + (if a.paused { 1 } else { 0 })
+    let right: Vec<Span> = []
+    for i in 0..groups.len() {
+        if i > 0 { right.push(span(if i <= badges { " " } else { " · " }, t.faint())) }
+        for s in groups[i] { right.push(s.clone()) }
+    }
+    right.push(span(" ", Style {}))
+    let rw = line_width(right)
+    let end = less(r.right(), rw)
+    let x = r.x + 1
+    for i in 0..TABS.len() {
+        let chosen = TABS[i].0 == a.tab
+        // The other tabs shrink to three letters when there's no room.
+        let label = if chosen || end >= tabs_w { " ${TABS[i].1} " } else { " ${TABS[i].1[..3]} " }
+        let line = Rect { x, y: r.y, w: width(label), h: 1 }
+        if line.right() > end { break }
+        let s = if !chosen { t.faint() } else if t.mono { Style { attr: REVERSE } } else { t.accented().with(UNDERLINE) }
+        let _ = g.text(x, r.y, end, label, s)
+        a.area(line, .Tab(i))
+        x += line.w + 1
+    }
+    if rw <= r.w { g.line(Rect { x: end, w: rw, ..r }, right) }
+}
+
+/// Text at the right end of a line.
+priv fn draw_hint(mut g: Grid, r: Rect, t: Theme, hint: str) { let _ = g.text(less(r.right(), width(hint) + 1), r.y, r.right(), hint, t.faint()) }
+
+priv fn App.draw_bars(mut a: App, mut g: Grid, y: u64) {
+    let t = a.theme
+    let r = Rect { x: 0, y, w: g.w, h: 1 }
+    if a.search.on {
+        let _ = g.text(0, r.y, r.right(), " /", t.key())
+        a.search.input.draw(mut g, Rect { x: 3, w: less(r.w, 30), ..r }, t, a.search.focus)
+        draw_hint(mut g, r, t, if a.search.focus { "Enter keep · Esc cancel" } else { "n/N next/prev · Esc clear" })
+        a.area(Rect { w: less(r.w, 26), ..r }, .SearchBar)
+        r.y += 1
+    }
+    if !a.filter.on && a.user_filter is .None { return }
+    let x: u64 = 0
+    if a.user_filter is .Some(u) {
+        let label = " user: ${u.1} "
+        let _ = g.text(1, r.y, r.right(), label, t.accented().with(REVERSE))
+        a.area(Rect { x: 1, w: width(label), ..r }, .Run(.UserFilter))
+        x = width(label) + 2
+    }
+    if a.filter.on {
+        let _ = g.text(x, r.y, r.right(), " \\", t.key())
+        a.filter.input.draw(mut g, Rect { x: x + 3, w: less(r.w, x + 30), ..r }, t, a.filter.focus)
+        a.area(Rect { x, w: less(r.w, x + 26), ..r }, .FilterBar)
+    }
+    draw_hint(mut g, r, t, "Esc clear")
+}
+
+priv fn App.draw_footer(mut a: App, mut g: Grid, whole: Rect) {
+    let t = a.theme
+    let r = whole.pad_x(1)
+    if !a.note.is_empty() {
+        g.line(r, [span("ℹ ", t.note()), span(a.note.clone(), t.text())])
+        return
+    }
+    let items: Vec<(str, str, Action)> = []
+    if !a.tagged.is_empty() { items.push(("Esc", "untag ${a.tagged.len()}", .UntagAll)) }
+    for x in footer(a.tab.context()) {
+        let k = a.keymap.hint(x)
+        if !k.is_empty() { items.push((k, a.short_label(x), x)) }
+    }
+    let x = r.x
+    for i in 0..items.len() {
+        let sep: u64 = if i > 0 { 3 } else { 0 }
+        let w = width(items[i].0) + 1 + width(items[i].1)
+        if x + sep + w > r.right() { break }
+        if i > 0 { let _ = g.text(x, r.y, r.right(), " · ", t.faint()) }
+        x += sep
+        let at = g.text(x, r.y, r.right(), items[i].0, t.key())
+        let _ = g.text(at + 1, r.y, r.right(), items[i].1, t.faint())
+        a.area(Rect { x, w, ..r }, .Run(items[i].2))
+        x += w
+    }
+}
+
+priv fn App.draw_toasts(a: App, mut g: Grid, area: Rect) {
+    let t = a.theme
+    let y = area.bottom()
+    for k in 0..a.toasts.len() {
+        let toast = a.toasts[a.toasts.len() - 1 - k].clone()
+        let (icon, style) = match toast.level {
+            .Info => ("ℹ", t.note()),
+            .Ok => ("✓", t.good()),
+            .Warn => ("!", t.warning()),
+            .Error => ("✗", t.bad()),
+        }
+        let text = truncate(toast.text, less(std.num.min(less(area.w, 4), 70), 4))
+        let w = width(text) + 6
+        if y < area.y + 3 { return }
+        y -= 3
+        let r = Rect { x: less(area.right(), w + 1), y, w: std.num.min(w, area.w), h: 3 }
+        g.clear(r)
+        g.frame(r, style)
+        g.line(r.inner(), [span("$icon ", style), span(text, Style {})])
+    }
+}
+
+priv fn shown(mut a: App, w: u64, h: u64) -> str needs { C } {
+    let g = Grid.new(w, h)
+    a.draw(mut g)
+    g.dump()
+}
+
+priv fn demo_app() -> App needs { C } {
+    let a = App.new(Config.new(), "/nonexistent/nattop.toml", Machine.demo(), true, [], 0)
+    a.toasts.clear()
+    a.sample(false)
+    a.sample(false)
+    a
+}
+
+test "every tab is drawn at every size" {
+    provide { C } {
+        for tab in TABS {
+            let sizes: [(u64, u64); 8] = [(60, 15), (80, 24), (120, 40), (220, 60), (20, 5), (1, 1), (0, 0), (30, 9)]
+            for s in sizes {
+                let a = demo_app()
+                a.set_tab(tab.0)
+                a.sample(false)
+                let text = shown(mut a, s.0, s.1)
+                assert s.0 < 60 || text.contains(tab.1[..3])
+            }
+        }
+    }
+}
+
+test "the processes are on screen" {
+    provide { C } {
+        let a = demo_app()
+        let text = shown(mut a, 160, 40)
+        for x in ["Processes", "CPU time", "State", "Command", "firefox", "sleeping", "load", "Memory", "Network", "/ search"] { assert text.contains(x) }
+        assert !text.contains("kworker")
+    }
+}
+
+test "every popup is drawn at every size" {
+    provide { C } {
+        for x in [Action.Help, Action.Palette, Action.Sort, Action.Columns, Action.Signal, Action.Kill, Action.IoPriority, Action.UserFilter, Action.Details, Action.Menu] {
+            let sizes: [(u64, u64); 5] = [(120, 40), (60, 15), (20, 7), (8, 6), (1, 1)]
+            for s in sizes {
+                let a = demo_app()
+                a.run(x)
+                let _ = shown(mut a, s.0, s.1)
+                assert a.popup.kind != .Nothing
+            }
+        }
+    }
+}
+
+priv fn press(mut a: App, text: str) needs { C } {
+    let keys: Vec<Input> = []
+    let _ = decode_input(std.bytes.of_str(text), mut keys)
+    for k in keys { a.on_input(k) }
+}
+
+test "keys find, filter, tag and send" {
+    provide { C } {
+        let a = demo_app()
+        press(mut a, "/firefox\r")
+        let i = a.selected() ?? 0
+        assert a.m.procs.list[i].command_line().contains("firefox")
+        press(mut a, "\\vim\r")
+        assert a.rows.len() == 1
+        press(mut a, "\u{1b}")
+        assert a.rows.len() > 5 && !a.filter.on
+        press(mut a, " ")
+        assert a.tagged.len() == 1
+        press(mut a, "x9")
+        assert a.popup.kind == .Confirm && a.popup.sig == 9
+        press(mut a, "y")
+        assert a.popup.kind == .Nothing && a.tagged.is_empty() && a.toasts.len() == 1
+    }
+}
+
+test "the tree keeps every process, and folds" {
+    provide { C } {
+        let a = demo_app()
+        let n = a.rows.len()
+        press(mut a, "t")
+        assert a.rows.len() == n
+        a.run(.ToggleAll)
+        assert a.rows.len() < n
+        a.run(.ToggleAll)
+        assert a.rows.len() == n
+    }
+}
+
+test "the selection follows its process" {
+    provide { C } {
+        let a = demo_app()
+        press(mut a, "jjj")
+        let pid = a.tables[0].sel
+        press(mut a, "I")
+        assert a.tables[0].sel == pid && a.m.procs.list[a.rows[a.tables[0].at].i].pid == pid
+    }
+}

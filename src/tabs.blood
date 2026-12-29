@@ -1,0 +1,399 @@
+/// The Disk, Network, GPU and System tabs.
+namespace nattop
+
+/// Draws a frame with a title, and returns what's inside.
+pub fn draw_panel(mut g: Grid, r: Rect, t: Theme, title: str) -> Rect {
+    g.frame(r, t.edge())
+    if r.w > 2 { let _ = g.text(r.x + 1, r.y, r.right() - 1, " $title ", t.faint()) }
+    r.inner()
+}
+
+/// The panels on top get at most this much of the body.
+priv fn top_height(r: Rect, wanted: u64) -> u64 {
+    std.num.min(std.num.max(std.num.min(wanted, less(r.h, 6) / 2 + 2), 3), r.h)
+}
+
+priv fn halves(r: Rect) -> (Rect, Rect) {
+    let w = (r.w + 1) / 2
+    (Rect { w, ..r }, Rect { x: r.x + w, w: r.w - w, ..r })
+}
+
+priv fn widest(names: Vec<str>, least: u64) -> u64 {
+    let w = least
+    for n in names { w = std.num.max(w, width(n)) }
+    w
+}
+
+pub fn App.draw_disk(mut a: App, mut g: Grid, r: Rect) needs { C } {
+    let t = a.theme
+    let n = std.num.max(a.m.disks.list.len(), a.m.mounts.len())
+    let top = Rect { h: top_height(r, n + 2), ..r }
+    let (left, right) = if r.w >= 110 { halves(top) } else { (top, Rect {}) }
+
+    let inner = draw_panel(mut g, left, t, "Devices")
+    let names: Vec<str> = []
+    for d in a.m.disks.list { names.push(d.name.clone()) }
+    let w = widest(names, 4)
+    let lines: Vec<Vec<Span>> = []
+    for d in a.m.disks.list {
+        // Empty card readers have a size of 0.
+        if d.size == 0 { continue }
+        let (full, empty) = bar(d.busy, 6)
+        let l: Vec<Span> = [
+            span("${pad_end(d.name, w)} ", t.text()),
+            span("R ", t.faint()),
+            span(pad_start(rate(d.read_bps), 9), if d.read_bps > 0.0 { t.note() } else { t.faint() }),
+            span("  W ", t.faint()),
+            span(pad_start(rate(d.write_bps), 9), if d.write_bps > 0.0 { t.style(MAGENTA) } else { t.faint() }),
+            span("  busy ", t.faint()),
+            span(full, t.level(d.busy)),
+            span(std.text.repeat("·", empty), t.faint()),
+            span("${pad_start(fixed(d.busy, 0), 4)}%  ", t.text()),
+        ]
+        push_size_spans(mut l, t, d.size)
+        l.push(span("  ${d.model}", t.faint()))
+        lines.push(move l)
+    }
+    if lines.is_empty() { lines.push([span("No block devices found", t.faint())]) }
+    g.lines(inner, lines, 0)
+
+    if right.w > 0 {
+        let inner = draw_panel(mut g, right, t, "Filesystems")
+        names.clear()
+        for m in a.m.mounts { names.push(m.path.clone()) }
+        let w = std.num.min(widest(names, 4), 24)
+        lines.clear()
+        for m in a.m.mounts {
+            let used = percent_of(m.used, m.total)
+            let (full, empty) = bar(used, 10)
+            let l: Vec<Span> = [
+                span("${pad_end(truncate(m.path, w), w)} ", t.text()),
+                span(pad_end(m.fs, 6), t.faint()),
+                span(full, t.level(used)),
+                span(std.text.repeat("·", empty), t.faint()),
+                span("${pad_start(fixed(used, 0), 4)}%  ", t.text()),
+            ]
+            push_size_spans(mut l, t, m.avail)
+            l.push(span(" free of ", t.faint()))
+            push_size_spans(mut l, t, m.total)
+            lines.push(move l)
+        }
+        g.lines(inner, lines, 0)
+    }
+    a.draw_table(mut g, r.below(top.h), 1)
+}
+
+pub fn App.draw_network(mut a: App, mut g: Grid, r: Rect) {
+    let t = a.theme
+    let top = Rect { h: top_height(r, a.m.net.ifaces.len() + 2), ..r }
+    let inner = draw_panel(mut g, top, t, "Interfaces")
+    let names: Vec<str> = []
+    for i in a.m.net.ifaces { names.push(i.name.clone()) }
+    let w = widest(names, 4)
+    let lines: Vec<Vec<Span>> = []
+    for i in a.m.net.ifaces {
+        let l: Vec<Span> = [
+            span(if i.up { "● " } else { "○ " }, if i.up { t.good() } else { t.faint() }),
+            span("${pad_end(i.name, w)} ", t.text()),
+            span("${pad_end(i.kind.label(), 10)} ", t.faint()),
+            span("↓", t.note()),
+            span(pad_start(rate(i.rx_bps), 9), if i.rx_bps > 1.0 { t.note() } else { t.faint() }),
+            span("  ↑", t.style(MAGENTA)),
+            span(pad_start(rate(i.tx_bps), 9), if i.tx_bps > 1.0 { t.style(MAGENTA) } else { t.faint() }),
+            span("  total ↓${size(i.rx_total)} ↑${size(i.tx_total)}  ", t.faint()),
+        ]
+        if i.wifi is .Some(wifi) {
+            let bars: u64 = if wifi.0 <= 20 { 1 } else if wifi.0 <= 45 { 2 } else if wifi.0 <= 70 { 3 } else { 4 }
+            let shown = ["", "▂   ", "▂▄  ", "▂▄▆ ", "▂▄▆█"]
+            l.push(span(shown[bars].clone(), if bars == 1 { t.bad() } else if bars == 2 { t.warning() } else { t.good() }))
+            l.push(span(" ${wifi.0}% ${wifi.1} dBm  ", t.faint()))
+        }
+        if i.speed > 0 { l.push(span("${i.speed} Mb/s  ", t.faint())) }
+        if i.errors + i.drops > 0 { l.push(span("${i.errors} errors ${i.drops} dropped  ", t.warning())) }
+        l.push(span(std.text.join(i.addrs, "  "), t.text()))
+        if i.kind == .Loopback {
+            for s in mut l { s.style = t.faint() }
+        }
+        lines.push(move l)
+    }
+    g.lines(inner, lines, 0)
+    a.draw_connections(mut g, r.below(top.h))
+}
+
+priv fn with_service(ip: str, port: u64) -> str {
+    let s = address(ip, port)
+    let name = service(port)
+    if !name.is_empty() {
+        s.push(" ")
+        s.push(name)
+    }
+    s
+}
+
+priv fn App.draw_connections(mut a: App, mut g: Grid, r: Rect) {
+    let t = a.theme
+    if !a.m.sockets.ready {
+        draw_empty(mut g, r, t, "Reading connections…", "")
+        return
+    }
+    if r.h < 3 { return }
+    let listening: u64 = 0
+    for s in a.m.sockets.list {
+        if s.listening() { listening += 1 }
+    }
+    let title = "Connections · ${a.m.sockets.list.len() - listening} open · $listening listening"
+    if a.m.sockets.partial { title.push(" · run as root to see every owner") }
+    let inner = draw_panel(mut g, r, t, title)
+    g.paint(inner.row(0), t.header())
+    let x = inner.x
+    for c in NET_COLUMNS {
+        if x >= inner.right() { break }
+        let sorted = c.0 == a.net_sort
+        let area = Rect { x, y: inner.y, w: std.num.min(c.2, inner.right() - x), h: 1 }
+        let _ = g.text(x, inner.y, area.right(), pad_end(sort_arrow(c.1, sorted, a.net_descending), c.2), if sorted { t.sorted_header() } else { t.header() })
+        a.area(area, .NetHeader(c.0))
+        x += c.2 + 1
+    }
+    let body = inner.below(1)
+    if a.net_rows.is_empty() {
+        draw_empty(mut g, body, t, "No connections", if a.filter.on { "Esc clears the filter." } else { "" })
+        return
+    }
+    a.net_height = body.h
+    if body.h == 0 { return }
+    keep_in_view(mut a.net_offset, a.net_sel, a.net_rows.len(), body.h)
+    for i in a.net_offset..std.num.min(a.net_offset + body.h, a.net_rows.len()) {
+        let line = body.row(i - a.net_offset)
+        let s = a.m.sockets.list[a.net_rows[i]].clone()
+        let who = if s.pid > 0 { "${s.process} (${s.pid})" } else if s.state == "time-wait" { "— (closed)" } else { "— (${a.m.procs.user(s.uid)})" }
+        let state = match s.state {
+            "connected" => t.good(),
+            "listening" => t.note(),
+            "open" => t.note(),
+            "connecting" => t.warning(),
+            "accepting" => t.warning(),
+            _ => t.faint(),
+        }
+        let p = pen(line)
+        if i == a.net_sel {
+            g.paint(line, t.selected())
+            p.force = true
+            p.forced = t.selected()
+        }
+        p.put(mut g, "${pad_end(truncate(who, 22), 22)} ", if s.pid > 0 { t.text() } else { t.faint() })
+        p.put(mut g, if s.udp { "udp    " } else { "tcp    " }, t.faint())
+        p.put(mut g, "${pad_end(truncate(with_service(s.local, s.local_port), 28), 28)} ", t.text())
+        let remote = if s.has_remote { with_service(s.remote, s.remote_port) } else { "—" }
+        p.put(mut g, "${pad_end(truncate(remote, 34), 34)} ", t.text())
+        p.put(mut g, pad_end(s.state, 12), state)
+        a.area(line, .NetRow(i))
+    }
+}
+
+pub fn App.draw_gpu(mut a: App, mut g: Grid, r: Rect) needs { C } {
+    let t = a.theme
+    if !a.m.gpu.found {
+        draw_empty(mut g, r, t, "No GPU found", "nattop reads Intel (xe, i915) and AMD (amdgpu) GPUs through /sys/class/drm.")
+        return
+    }
+    let top = Rect { h: top_height(r, 5 + std.num.max(a.m.gpu.engines.len(), 1)), ..r }
+    let (left, right) = halves(top)
+    let inner = draw_panel(mut g, left, t, if a.m.gpu.name.is_empty() { "GPU" } else { a.m.gpu.name.clone() })
+    let cells = std.num.clamp(less(inner.w, 24), 4, 30)
+    let lines: Vec<Vec<Span>> = [meter(t, "Busy", 7, a.m.gpu.busy, cells, "${pct(a.m.gpu.busy)}%")]
+    if a.m.gpu.mhz is .Some(mhz) {
+        let top_mhz = std.num.max(a.m.gpu.max_mhz ?? mhz, 1)
+        let text = if mhz == 0 { "asleep (power saving) · max $top_mhz MHz" } else { "$mhz / $top_mhz MHz" }
+        lines.push(meter(t, "Clock", 7, percent_of(mhz, top_mhz), cells, text))
+    }
+    if a.m.gpu.vram_used is .Some(used) {
+        let total = a.m.gpu.vram_total ?? 0
+        if total > 0 { lines.push(meter(t, "VRAM", 7, percent_of(used, total), cells, "${size(used)} / ${size(total)}")) }
+    }
+    lines.push(field(t, "Driver", 7, a.m.gpu.driver.clone(), ""))
+    g.lines(inner, lines, 0)
+
+    let engines = draw_panel(mut g, right, t, "Engines")
+    let names: Vec<str> = []
+    for e in a.m.gpu.engines { names.push(e.name.clone()) }
+    let w = widest(names, 0)
+    let cells = std.num.clamp(less(engines.w, w + 8), 4, 30)
+    lines.clear()
+    for e in a.m.gpu.engines { lines.push(meter(t, e.name, w, e.pct, cells, "${pct(e.pct)}%")) }
+    if lines.is_empty() { lines.push([span("Reading per-engine use…", t.faint())]) }
+    g.lines(engines, lines, 0)
+    a.draw_table(mut g, r.below(top.h), 2)
+}
+
+/// `Name   value  a remark`
+pub fn field(t: Theme, name: str, w: u64, move value: str, remark: str) -> Vec<Span> {
+    let l: Vec<Span> = [span("${pad_end(name, w)} ", t.faint()), span(value, t.text())]
+    if !remark.is_empty() { l.push(span(remark.clone(), t.faint())) }
+    l
+}
+
+priv fn push_pressure(mut lines: Vec<Vec<Span>>, t: Theme, name: str, pressure: Option<Pressure>, cells: u64) {
+    let .Some(p) = pressure else { return }
+    let l = meter(t, name, 8, p.some.avg10, cells, "${fixed(p.some.avg10, 1)}% · ${fixed(p.some.avg60, 1)}% · ${fixed(p.some.avg300, 1)}%  ")
+    let worst = p.some.avg10
+    if p.full is .Some(f) { worst = std.num.max(worst, f.avg10 * 2.0) }
+    l.push(if worst < 5.0 { span("fine", t.good()) } else if worst < 25.0 { span("under pressure", t.warning()) } else { span("starved", t.bad()) })
+    lines.push(move l)
+}
+
+priv fn App.pressure_lines(a: App, cells: u64) -> Vec<Vec<Span>> {
+    let t = a.theme
+    let v: Vec<Vec<Span>> = [[span("Share of time work was stalled waiting (last 10s · 1m · 5m)", t.faint())]]
+    push_pressure(mut v, t, "CPU", a.m.sensors.cpu, cells)
+    push_pressure(mut v, t, "Memory", a.m.sensors.memory, cells)
+    push_pressure(mut v, t, "Disk I/O", a.m.sensors.io, cells)
+    if v.len() == 1 { v.push([span("Not available (kernel built without CONFIG_PSI)", t.faint())]) }
+    v
+}
+
+priv fn App.memory_lines(a: App, cells: u64) -> Vec<Vec<Span>> {
+    let t = a.theme
+    let m = a.m.mem
+    let v: Vec<Vec<Span>> = [
+        meter(t, "Used", 9, m.used_pct(), cells, "${size(m.used)} of ${size(m.total)}"),
+        field(t, "Available", 9, size(m.available), "  what new programs can get without swapping"),
+        field(t, "Cache", 9, size(m.cache), "  file data kept in RAM, freed when needed"),
+        field(t, "Buffers", 9, size(m.buffers), ""),
+        field(t, "Shared", 9, size(m.shared), "  tmpfs and shared memory"),
+    ]
+    v[1][1].style = t.good()
+    v[2][1].style = t.warning()
+    if m.swap_total > 0 { v.push(meter(t, "Swap", 9, m.swap_pct(), cells, "${size(m.swap_used)} of ${size(m.swap_total)}")) }
+    if m.zswapped > 0 { v.push(field(t, "Zswap", 9, "${size(m.zswapped)} compressed to ${size(m.zswap)}", "")) }
+    if m.dirty + m.writeback > 1048576 { v.push(field(t, "Dirty", 9, size(m.dirty + m.writeback), "  waiting to be written to disk")) }
+    v
+}
+
+priv fn App.power_lines(a: App, cells: u64) -> Vec<Vec<Span>> {
+    let t = a.theme
+    let v: Vec<Vec<Span>> = []
+    if !a.m.sensors.battery.found {
+        if a.m.sensors.on_ac is .Some(ac) {
+            v.push(field(t, "Power", 8, if ac { "on AC" } else { "on battery" }, ""))
+        } else {
+            v.push([span("No battery", t.faint())])
+        }
+        return v
+    }
+    let b = a.m.sensors.battery.clone()
+    v.push(meter(t, "Charge", 8, b.percent, cells, "${fixed(b.percent, 0)}% ${std.text.lower(b.status)}"))
+    // A full battery is good news, unlike a full disk.
+    v[0][1].style = if b.percent < 15.0 { t.bad() } else if b.percent < 30.0 { t.warning() } else { t.good() }
+    if b.watts is .Some(w) {
+        let left = ""
+        if b.time_left is .Some(secs) { left = "  ·  ${duration(secs)} ${if w < 0.0 { "to full" } else { "left" }}" }
+        v.push(field(t, "Power", 8, "${if w < 0.0 { "charging at" } else { "drawing" }} ${fixed(w.abs(), 1)} W", left))
+    }
+    if b.health is .Some(h) {
+        v.push(field(t, "Health", 8, "${fixed(h, 0)}% of design capacity", if b.cycles > 0 { "  ·  ${b.cycles} cycles" } else { "" }))
+        if h < 70.0 { v[v.len() - 1][1].style = t.warning() }
+    }
+    if b.charge_limit is .Some(l) { v.push(field(t, "Limit", 8, "charging stops at $l%", "")) }
+    v
+}
+
+priv fn App.temperature_lines(a: App) -> Vec<Vec<Span>> {
+    let t = a.theme
+    let v: Vec<Vec<Span>> = []
+    for x in a.m.sensors.temps {
+        if !x.ok { continue }
+        let limit = x.high ?? x.crit ?? 100.0
+        let style = if x.celsius >= limit { t.bad() } else if x.celsius >= limit - 15.0 { t.warning() } else { t.text() }
+        let label = if x.label == x.chip { x.chip.clone() } else { "${x.chip} ${x.label}" }
+        v.push([span("${pad_end(truncate(label, 26), 26)} ", t.faint()), span("${pad_start(fixed(x.celsius, 1), 5)}°C", style)])
+    }
+    for x in a.m.sensors.fans {
+        v.push([span("${pad_end(truncate("${x.chip} ${x.label}", 26), 26)} ", t.faint()), span("${pad_start("${x.rpm}", 5)} rpm", t.text())])
+    }
+    if v.is_empty() { v.push([span("No sensors found", t.faint())]) }
+    v
+}
+
+priv fn App.cpu_lines(a: App, w: u64) -> Vec<Vec<Span>> {
+    let t = a.theme
+    let v: Vec<Vec<Span>> = [
+        field(t, "Model", 6, a.m.cpu.model.clone(), ""),
+        field(t, "Usage", 6, "user ${fixed(a.m.cpu.user, 1)}%  system ${fixed(a.m.cpu.system, 1)}%  iowait ${fixed(a.m.cpu.iowait, 1)}%", ""),
+    ]
+    let per_line = std.num.max(less(w, 10) / 12, 1)
+    for i in 0..a.m.cpu.cores.len() {
+        if i % per_line == 0 { v.push([span(if i == 0 { "Cores  " } else { "       " }, t.faint())]) }
+        let at = v.len() - 1
+        let (full, empty) = bar(a.m.cpu.cores[i], 6)
+        v[at].push(span("${pad_start("$i", 2)} ", t.faint()))
+        v[at].push(span(full, t.level(a.m.cpu.cores[i])))
+        v[at].push(span("${std.text.repeat("·", empty)}  ", t.faint()))
+    }
+    let clocks: Vec<str> = []
+    for i in 0..a.m.cpu.freqs.len() {
+        if a.m.cpu.freqs[i] > 0 { clocks.push("$i:${fixed(a.m.cpu.freqs[i].to_f64() / 1000.0, 1)}") }
+    }
+    let per_line = std.num.max(less(w, 10) / 8, 1)
+    let i: u64 = 0
+    while i < clocks.len() {
+        let to = std.num.min(i + per_line, clocks.len())
+        v.push(field(t, if i == 0 { "GHz" } else { "" }, 6, std.text.join(clocks.slice(i, to), "  "), ""))
+        i = to
+    }
+    let n = a.m.procs.tasks
+    v.push(field(t, "Tasks", 6, "${n.processes} processes, ${n.threads} threads, ${n.kernel} kernel threads; ${a.m.cpu.running} running, ${a.m.cpu.blocked} blocked on I/O", ""))
+    v
+}
+
+priv fn App.machine_lines(a: App) -> Vec<Vec<Span>> needs { C } {
+    let t = a.theme
+    let l = a.m.load
+    [
+        field(t, "Host", 7, a.m.hostname.clone(), ""),
+        field(t, "Kernel", 7, a.m.kernel.clone(), ""),
+        field(t, "Booted", 7, "${datetime(a.m.boot_time)}  (up ${duration(a.m.uptime.to_u64())})", ""),
+        field(t, "Load", 7, "${fixed(l[0], 2)} ${fixed(l[1], 2)} ${fixed(l[2], 2)}", "  (1, 5, 15 min; ${a.cores()} cores, so ${a.cores()} = fully busy)"),
+    ]
+}
+
+pub fn App.draw_system(mut a: App, mut g: Grid, r: Rect) needs { C } {
+    let t = a.theme
+    let two = r.w >= 100
+    let w = if two { r.w / 2 } else { r.w }
+    let cells = std.num.clamp(less(w, 34), 6, 30)
+    let panels = [
+        ("Pressure", a.pressure_lines(cells)),
+        ("Memory", a.memory_lines(cells)),
+        ("CPU", a.cpu_lines(w)),
+        ("Battery & power", a.power_lines(cells)),
+        ("Temperatures & fans", a.temperature_lines()),
+        ("Machine", a.machine_lines()),
+    ]
+    // Each panel goes to the shorter column. They're drawn on a grid as tall as they need, and the
+    // part that's scrolled to is copied from there.
+    let left: u64 = 0
+    let right: u64 = 0
+    let places: Vec<Rect> = []
+    let (lr, rr) = if two { halves(Rect { w: r.w }) } else { (Rect { w: r.w }, Rect {}) }
+    for p in panels {
+        let h = p.1.len() + 2
+        if two && right < left {
+            places.push(Rect { y: right, h, ..rr })
+            right += h
+        } else {
+            places.push(Rect { y: left, h, ..lr })
+            left += h
+        }
+    }
+    let total = std.num.max(std.num.max(left, right), 1)
+    let tall = Grid.new(r.w, total)
+    for i in 0..panels.len() {
+        let inner = draw_panel(mut tall, places[i], t, panels[i].0)
+        tall.lines(inner, panels[i].1, 0)
+    }
+    a.sys_max = less(total, r.h)
+    a.sys_scroll = std.num.min(a.sys_scroll, a.sys_max)
+    for y in 0..std.num.min(r.h, total - a.sys_scroll) {
+        for x in 0..r.w { g.cells[(r.y + y) * g.w + r.x + x] = tall.cells[(y + a.sys_scroll) * r.w + x] }
+    }
+}

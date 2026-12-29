@@ -1,0 +1,299 @@
+/// The C library, and thin wrappers for reading the kernel's text files.
+namespace nattop
+
+pub shareable extern service C {
+    fn openat(dir: i32, @ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat"
+    fn close(fd: i32) -> i32 = "close"
+    fn read(fd: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, data: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn pread(fd: i32, @ptr mut out: [u8], len: u64, at: i64) -> i64 fails { std.os.Errno } = "pread"
+    fn lseek(fd: i32, at: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek"
+    fn getdents64(fd: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "getdents64"
+    fn readlinkat(dir: i32, @ptr path: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "readlinkat"
+    fn statx(dir: i32, @ptr path: [u8], flags: i32, mask: u32, @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "statx"
+    fn statvfs(@ptr path: [u8], @ptr mut out: [u64]) -> i32 fails { std.os.Errno } = "statvfs"
+    fn ioctl_size(fd: i32, request: u64, ...@ptr mut value: [u16]) -> i32 fails { std.os.Errno } = "ioctl"
+    fn poll(@ptr mut fds: [i32], count: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn tcgetattr(fd: i32, @ptr mut mode: [u32]) -> i32 fails { std.os.Errno } = "tcgetattr"
+    fn tcsetattr(fd: i32, when: i32, @ptr mode: [u32]) -> i32 fails { std.os.Errno } = "tcsetattr"
+    fn sigemptyset(@ptr mut set: [u64]) -> i32 = "sigemptyset"
+    fn sigaddset(@ptr mut set: [u64], sig: i32) -> i32 = "sigaddset"
+    fn pthread_sigmask(how: i32, @ptr set: [u64], old: u64) -> i32 = "pthread_sigmask"
+    fn signalfd(fd: i32, @ptr set: [u64], flags: i32) -> i32 fails { std.os.Errno } = "signalfd"
+    fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn setpriority(which: i32, who: u32, nice: i32) -> i32 fails { std.os.Errno } = "setpriority"
+    fn ioprio_get(number: i64, ...which: i64, who: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn ioprio_set(number: i64, ...which: i64, who: i64, value: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn getuid() -> u32 = "getuid"
+    fn getpid() -> i32 = "getpid"
+    fn getrlimit(kind: i32, @ptr mut limit: [u64]) -> i32 fails { std.os.Errno } = "getrlimit"
+    fn setrlimit(kind: i32, @ptr limit: [u64]) -> i32 fails { std.os.Errno } = "setrlimit"
+    fn sysconf(name: i32) -> i64 = "sysconf"
+    fn uname(@ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "uname"
+    fn getifaddrs(@ptr mut head: [u64]) -> i32 fails { std.os.Errno } = "getifaddrs"
+    fn freeifaddrs(head: u64) = "freeifaddrs"
+    fn copy_from(@ptr mut into: [u8], from: u64, len: u64) -> u64 = "memcpy"
+    fn localtime_r(@ptr time: [i64], @ptr mut out: [i32]) -> u64 = "localtime_r"
+    fn clock_gettime(clock: i32, @ptr mut out: [i64]) -> i32 = "clock_gettime"
+    fn mkdirat(dir: i32, @ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdirat"
+    fn renameat(from: i32, @ptr path: [u8], to: i32, @ptr new_path: [u8]) -> i32 fails { std.os.Errno } = "renameat"
+    fn isatty(fd: i32) -> i32 = "isatty"
+    fn pipe2(@ptr mut ends: [i32], flags: i32) -> i32 fails { std.os.Errno } = "pipe2"
+    fn fork() -> i32 fails { std.os.Errno } = "fork"
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2"
+    fn waitpid(pid: i32, status: u64, flags: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    fn quit(status: i32) = "_exit"
+}
+
+pub const AT_FDCWD: i32 = -100
+priv const O_CLOEXEC: i32 = 0o2000000
+priv const O_WRONLY: i32 = 1
+priv const O_CREAT: i32 = 0o100
+priv const O_TRUNC: i32 = 0o1000
+
+pub const SECOND: u64 = 1_000_000_000
+pub const MILLI: u64 = 1_000_000
+
+/// Nanoseconds on a clock that never jumps.
+pub fn now() -> u64 needs { C } {
+    let t: [i64; 2] = [0; 2]
+    let _ = C.clock_gettime(1, mut t)
+    t[0].to_u64() * SECOND + t[1].to_u64()
+}
+
+/// Seconds since 1970.
+pub fn wall() -> i64 needs { C } {
+    let t: [i64; 2] = [0; 2]
+    let _ = C.clock_gettime(0, mut t)
+    t[0]
+}
+
+/// `text` with the NUL that C needs after it.
+pub fn c_string(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len() + 1)
+    out.push_bytes(text)
+    out.push(0)
+    out
+}
+
+/// An open descriptor for reading, or -1.
+pub fn open_read(path: str) -> i32 needs { C } {
+    C.openat(AT_FDCWD, c_string(path), O_CLOEXEC, 0) catch { std.os.Errno { .. } => -1 }
+}
+
+pub fn close_fd(fd: i32) needs { C } {
+    if fd >= 0 { let _ = C.close(fd) }
+}
+
+/// Memory for file contents that is used again for every read.
+pub struct Scratch {
+    pub data: Vec<u8>
+    pub len: u64 = 0
+}
+
+pub fn Scratch.new() -> Scratch { Scratch { data: std.Vec.zeroed_u8(16384) } }
+
+pub fn Scratch.bytes(s: Scratch) -> [u8] { s.data.view_of()[0..s.len] }
+
+pub fn Scratch.text(s: Scratch) -> str { std.text.from_utf8_lossy(s.bytes()) }
+
+/// Reads an open file again from its start. False when that fails, as it does once a process is gone.
+pub fn Scratch.reload(mut s: Scratch, fd: i32) -> bool needs { C } {
+    s.len = 0
+    if fd < 0 { return false }
+    loop {
+        if s.len == s.data.len() { s.data.resize_u8(s.data.len() * 2, 0) }
+        let cap = s.data.len()
+        let n = C.pread(fd, mut s.data.slice_mut(s.len, cap), cap - s.len, s.len.to_i64()) catch {
+            std.os.Errno { .. } => return false,
+        }
+        if n <= 0 { return true }
+        s.len += n.to_u64()
+        // The kernel hands over small files whole; only a full page can have more behind it.
+        if n < 1024 { return true }
+    }
+}
+
+pub fn Scratch.load(mut s: Scratch, path: str) -> bool needs { C } {
+    s.len = 0
+    let fd = open_read(path)
+    if fd < 0 { return false }
+    let ok = s.reload(fd)
+    close_fd(fd)
+    ok
+}
+
+/// The first line of a file, trimmed.
+pub fn Scratch.line(mut s: Scratch, path: str) -> Option<str> needs { C } {
+    if !s.load(path) { return .None }
+    let b = s.bytes()
+    let end = std.bytes.find_byte(b, 0, b.len(), '\n')
+    .Some(std.text.from_utf8_lossy(std.bytes.trim_ascii(b[0..end])))
+}
+
+pub fn Scratch.number(mut s: Scratch, path: str) -> Option<u64> needs { C } {
+    if !s.load(path) { return .None }
+    whole_number(s.bytes())
+}
+
+/// The number that is a whole file's contents.
+pub fn whole_number(text: [u8]) -> Option<u64> {
+    let b = std.bytes.trim_ascii(text)
+    if b.is_empty() { return .None }
+    for c in b {
+        if !std.text.is_ascii_digit(c) { return .None }
+    }
+    .Some(leading_number(b))
+}
+
+pub fn exists(path: str) -> bool needs { C } {
+    let raw: [u8; 256] = [0; 256]
+    (try C.statx(AT_FDCWD, c_string(path), 0, 0, mut raw)).is_ok()
+}
+
+pub fn read_link(path: str) -> Option<str> needs { C } {
+    let raw: [u8; 4096] = [0; 4096]
+    let n = C.readlinkat(AT_FDCWD, c_string(path), mut raw) catch { std.os.Errno { .. } => return .None }
+    .Some(std.text.from_utf8_lossy(raw[0..n.to_u64()]))
+}
+
+/// Names in an open directory, without `.` and `..`, passed on one at a time.
+pub fn each_entry(fd: i32, mut buf: Vec<u8>, f: [u8] -> ()) -> bool needs { C } {
+    let _ = try C.lseek(fd, 0, 0)
+    loop {
+        let n = C.getdents64(fd, mut buf.slice_mut(0, buf.len())) catch { std.os.Errno { .. } => return false }
+        if n <= 0 { return true }
+        let at: u64 = 0
+        while at < n.to_u64() {
+            let size = std.bytes.load_u16_le(buf, at + 16).to_u64()
+            let from = at + 19
+            let end = std.bytes.find_byte(buf, from, at + size, 0)
+            let name = buf.view_of()[from..end]
+            if !(name[0] == '.' && (name.len() == 1 || (name.len() == 2 && name[1] == '.'))) { f(name) }
+            at += size
+        }
+    }
+}
+
+/// The names in a directory, sorted; none when it can't be read.
+pub fn list_dir(path: str) -> Vec<str> needs { C } {
+    let out: Vec<str> = []
+    let fd = open_read(path)
+    if fd < 0 { return out }
+    let buf = std.Vec.zeroed_u8(8192)
+    let _ = each_entry(fd, mut buf) { name => out.push(std.text.from_utf8_lossy(name)) }
+    close_fd(fd)
+    out.sort()
+    out
+}
+
+pub fn write_all(fd: i32, data: [u8]) -> bool needs { C } {
+    let done: u64 = 0
+    while done < data.len() {
+        let n = C.write(fd, data[done..]) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                return false
+            },
+        }
+        done += n.to_u64()
+    }
+    true
+}
+
+pub fn write_file(path: str, data: [u8]) needs { C } fails { std.os.Errno } {
+    let fd = C.openat(AT_FDCWD, c_string(path), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o644)?
+    let ok = write_all(fd, data)
+    close_fd(fd)
+    if !ok { fail std.os.Errno { code: std.os.EIO } }
+}
+
+/// Moves past the next run of spaces and returns the field after it, which is empty at the end.
+pub fn next_field(b: [u8], mut at: u64) -> [u8] from { b } {
+    while at < b.len() && std.bytes.is_space(b[at]) { at += 1 }
+    let from = at
+    while at < b.len() && !std.bytes.is_space(b[at]) { at += 1 }
+    b[from..at]
+}
+
+/// The digits at the start of `b` as a number; 0 when there are none.
+pub fn leading_number(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in b {
+        if c < '0' || c > '9' { break }
+        n = n.wrapping_mul(10).wrapping_add((c - '0').to_u64())
+    }
+    n
+}
+
+pub fn next_number(b: [u8], mut at: u64) -> u64 { leading_number(next_field(b, mut at)) }
+
+pub fn next_signed(b: [u8], mut at: u64) -> i64 {
+    let f = next_field(b, mut at)
+    if !f.is_empty() && f[0] == '-' { - leading_number(f[1..]).to_i64() } else { leading_number(f).to_i64() }
+}
+
+pub fn next_decimal(b: [u8], mut at: u64) -> f64 { decimal(next_field(b, mut at)) }
+
+pub fn decimal(b: [u8]) -> f64 { std.num.parse_f64_bytes(b) ?? 0.0 }
+
+pub fn skip_fields(b: [u8], mut at: u64, n: u64) {
+    for _ in 0..n { let _ = next_field(b, mut at) }
+}
+
+/// The rest of the line at `at`, which moves to the start of the next one. Empty at the end too, so
+/// loops check `at` first.
+pub fn next_line(b: [u8], mut at: u64) -> [u8] from { b } {
+    let from = at
+    let end = std.bytes.find_byte(b, from, b.len(), '\n')
+    at = std.num.min(end + 1, b.len())
+    b[from..end]
+}
+
+pub fn lossy(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+test "whole numbers" {
+    assert whole_number(b" 42\n") is .Some(42)
+    assert whole_number(b"4x") is .None
+    assert whole_number(b"\n") is .None
+}
+
+test "fields and lines" {
+    let b: Vec<u8> = b"  12 -7 x\n3.5"
+    let at: u64 = 0
+    let line = next_line(b, mut at)
+    let f: u64 = 0
+    assert next_number(line, mut f) == 12
+    assert next_signed(line, mut f) == -7
+    assert lossy(next_field(line, mut f)) == "x"
+    assert next_field(line, mut f).is_empty()
+    assert next_decimal(b, mut at) == 3.5
+}
+
+/// What the system calls error number `code`.
+pub fn os_error(code: i32) -> str { std.os.Errno { code }.message() }
+
+/// Seconds since boot, sleep included: the clock that process start times use.
+pub fn uptime() -> f64 needs { C } {
+    let t: [i64; 2] = [0; 2]
+    let _ = C.clock_gettime(7, mut t)
+    t[0].to_f64() + t[1].to_f64() / SECOND.to_f64()
+}
+
+/// Appends a number to a path that is being built.
+pub fn push_number(mut path: Vec<u8>, n: i32) { path.push_u64(n.to_u64()) }
+
+/// Per second, from two readings of a counter. Counters that were reset give 0.
+pub fn per_second(now: u64, before: u64, secs: f64) -> f64 {
+    if secs <= 0.0 { 0.0 } else { less(now, before).to_f64() / secs }
+}
+
+/// How many more files than this may stay open between samples.
+pub fn raise_file_limit() -> u64 needs { C } {
+    let limit: [u64; 2] = [0; 2]
+    let _ = try C.getrlimit(7, mut limit)
+    limit[0] = limit[1]
+    let _ = try C.setrlimit(7, limit)
+    let _ = try C.getrlimit(7, mut limit)
+    less(std.num.min(limit[0], 60000), 256)
+}

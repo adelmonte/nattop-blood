@@ -1,0 +1,611 @@
+/// Processes, and their threads on request, from `/proc/<pid>`.
+///
+/// The files that are read every time stay open, and what rarely changes is only looked at now and
+/// then. CPU use is the difference to the reading before.
+namespace nattop
+
+/// Set in the flags of kernel threads.
+priv const PF_KTHREAD: u64 = 0x200000
+
+@derive(Copy, Eq)
+pub enum Kind { Process, Thread, Kernel }
+
+/// Processes that just started or exited are highlighted for a few seconds.
+@derive(Copy, Eq)
+pub enum Change { None, New, Exiting }
+
+@derive(Copy, Eq)
+pub enum IoClass { Auto, Realtime, BestEffort, Idle }
+
+/// Levels go from 0, the highest, to 7.
+@derive(Copy, Eq)
+pub struct IoPrio {
+    pub class: IoClass
+    pub level: u64
+}
+
+pub fn IoPrio.label(p: IoPrio) -> str {
+    match p.class {
+        .Realtime => "realtime ${p.level}",
+        .Idle => "idle",
+        _ => "normal ${p.level}",
+    }
+}
+
+/// Lower is more important.
+pub fn IoPrio.rank(p: IoPrio) -> u64 {
+    match p.class {
+        .Realtime => p.level,
+        .Idle => 16,
+        _ => 8 + p.level,
+    }
+}
+
+pub struct Proc {
+    pub pid: i32
+    pub ppid: i32 = 0
+    /// The owning process of a thread, otherwise the pid itself.
+    pub tgid: i32
+    pub uid: u32 = 0
+    pub user: str = ""
+    pub kind: Kind = .Process
+    pub state: u8 = 'S'
+    pub nice: i64 = 0
+    pub priority: i64 = 20
+    pub realtime: bool = false
+    pub threads: u64 = 1
+    /// Clock ticks after boot.
+    pub start: u64 = 0
+    /// Clock ticks of CPU time.
+    pub ticks: u64 = 0
+    /// 100 is one full core.
+    pub cpu_pct: f64 = 0.0
+    pub last_cpu: u64 = 0
+    pub rss: u64 = 0
+    pub virt: u64 = 0
+    pub shared: u64 = 0
+    pub mem_pct: f64 = 0.0
+    pub comm: str = ""
+    pub argv0: str = ""
+    pub args: str = ""
+    pub exe_deleted: bool = false
+    /// Whether the I/O numbers may be read, which takes the same user or root.
+    pub has_io: bool = false
+    pub io_read: f64 = 0.0
+    pub io_write: f64 = 0.0
+    pub read_total: u64 = 0
+    pub write_total: u64 = 0
+    /// Share of time spent waiting for the disk.
+    pub io_wait: Option<f64> = .None
+    pub ioprio: Option<IoPrio> = .None
+    pub gpu_pct: Option<f64> = .None
+    pub gpu_mem: u64 = 0
+    pub tty: bool = false
+    pub change: Change = .None
+    pub mine: bool = false
+    stat_fd: i32 = -1
+    statm_fd: i32 = -1
+    /// When the counters were last read, and the I/O ones.
+    read_at: u64 = 0
+    io_at: u64 = 0
+    blkio: u64 = 0
+    /// The sample it was last seen in and the one it first appeared in.
+    seen: u64 = 0
+    since: u64 = 0
+    /// When it first appeared, or when it was gone.
+    changed_at: u64 = 0
+}
+
+pub fn Proc.io_rate(p: Proc) -> Option<f64> { if p.has_io { .Some(p.io_read + p.io_write) } else { .None } }
+
+/// Where the program's name starts and ends in `argv0`.
+pub fn Proc.name_range(p: Proc) -> (u64, u64) {
+    let b: [u8] = p.argv0
+    // Some programs turn argv[0] into a title ("avahi-daemon: running"), so the path ends at the
+    // first space.
+    let head = std.bytes.find_byte(b, 0, b.len(), ' ')
+    let base: u64 = 0
+    for i in 0..head {
+        if b[i] == '/' { base = i + 1 }
+    }
+    (base, std.bytes.find_byte2(b, base, b.len(), ' ', ':'))
+}
+
+/// The name to show: the program's, or what the kernel calls it.
+pub fn Proc.name(p: Proc) -> str {
+    if p.argv0.is_empty() { return p.comm.clone() }
+    let (from, to) = p.name_range()
+    p.argv0[from..to].clone()
+}
+
+/// What follows the name on the command line.
+pub fn Proc.rest(p: Proc) -> str {
+    if p.argv0.is_empty() { return "" }
+    let (_, to) = p.name_range()
+    let s = p.argv0[to..].clone()
+    if !p.args.is_empty() {
+        s.push(" ")
+        s.push(p.args)
+    }
+    s
+}
+
+pub fn state_word(c: u8) -> str {
+    match c {
+        'R' => "running",
+        'S' => "sleeping",
+        'D' => "disk wait",
+        'Z' => "zombie",
+        'T' => "stopped",
+        't' => "traced",
+        'X' => "dead",
+        'x' => "dead",
+        'I' => "idle",
+        'W' => "paging",
+        'P' => "parked",
+        _ => "unknown",
+    }
+}
+
+pub fn state_explained(c: u8) -> str {
+    match c {
+        'R' => "on a CPU right now, or ready and waiting for one",
+        'S' => "waiting for something (input, a timer, the network); normal for most processes",
+        'D' => "waiting on disk or a driver and can't be interrupted; many of these means slow storage",
+        'Z' => "finished, but its parent hasn't collected the exit status yet; uses no resources",
+        'T' => "paused, e.g. by Ctrl-Z or SIGSTOP; send CONT to resume",
+        't' => "paused by a debugger",
+        'I' => "an idle kernel thread",
+        _ => "",
+    }
+}
+
+/// What the screen needs, so that nothing else is collected.
+@derive(Copy, Eq)
+pub struct Wants {
+    pub kernel: bool = false
+    pub threads: bool = false
+    pub io: bool = false
+    pub ioprio: bool = false
+    pub gpu: bool = false
+    pub sockets: bool = false
+    /// Everything about the network interfaces, not only their traffic.
+    pub net: bool = false
+    /// Every sensor, mounts and pressure.
+    pub system: bool = false
+    /// The process whose details are open; it gets everything.
+    pub pid: i32 = 0
+    pub highlight: u64 = 5
+}
+
+/// Fields of `/proc/<pid>/stat`.
+@derive(Copy)
+pub struct Stat {
+    state: u8 = '?'
+    ppid: i32 = 0
+    tty: bool = false
+    flags: u64 = 0
+    ticks: u64 = 0
+    priority: i64 = 0
+    nice: i64 = 0
+    threads: u64 = 0
+    start: u64 = 0
+    processor: u64 = 0
+    realtime: bool = false
+    blkio: u64 = 0
+}
+
+/// The name can hold spaces and parentheses, so it ends at the last `)`.
+pub fn stat_name(b: [u8]) -> [u8] from { b } {
+    let from = std.num.min(std.bytes.find_byte(b, 0, b.len(), '(') + 1, b.len())
+    let to = std.bytes.rfind_byte(b, ')') ?? from
+    if to < from { return b[0..0] }
+    b[from..to]
+}
+
+pub fn parse_stat(b: [u8]) -> Option<Stat> {
+    let close = std.bytes.rfind_byte(b, ')')
+    let .Some(end) = close else { return .None }
+    let at = end + 1
+    let s = Stat {}
+    let state = next_field(b, mut at)
+    if state.is_empty() { return .None }
+    s.state = state[0]
+    s.ppid = next_number(b, mut at).to_i32()
+    skip_fields(b, mut at, 2)
+    s.tty = next_signed(b, mut at) != 0
+    skip_fields(b, mut at, 1)
+    s.flags = next_number(b, mut at)
+    skip_fields(b, mut at, 4)
+    s.ticks = next_number(b, mut at) + next_number(b, mut at)
+    skip_fields(b, mut at, 2)
+    s.priority = next_signed(b, mut at)
+    s.nice = next_signed(b, mut at)
+    s.threads = next_number(b, mut at)
+    skip_fields(b, mut at, 1)
+    s.start = next_number(b, mut at)
+    skip_fields(b, mut at, 16)
+    s.processor = next_number(b, mut at)
+    s.realtime = next_number(b, mut at) > 0
+    skip_fields(b, mut at, 1)
+    s.blkio = next_number(b, mut at)
+    .Some(s)
+}
+
+/// The program, and its arguments joined with spaces.
+pub fn parse_cmdline(raw: [u8]) -> (str, str) {
+    let end = raw.len()
+    while end > 0 && raw[end - 1] == 0 { end -= 1 }
+    let first = std.bytes.find_byte(raw, 0, end, 0)
+    let rest: Vec<u8> = []
+    for i in std.num.min(first + 1, end)..end {
+        let c = raw[i]
+        rest.push(if c == 0 || c == '\n' || c == '\t' { ' ' } else { c })
+    }
+    (lossy(raw[0..first]), lossy(rest))
+}
+
+pub fn read_ioprio(pid: i32) -> Option<IoPrio> needs { C } {
+    let v = C.ioprio_get(252, 1, pid.to_i64()) catch { std.os.Errno { .. } => return .None }
+    let class: IoClass = match v >> 13 {
+        1 => .Realtime,
+        2 => .BestEffort,
+        3 => .Idle,
+        _ => .Auto,
+    }
+    .Some(IoPrio { class, level: (v & 0x1fff).to_u64() })
+}
+
+@derive(Copy)
+pub struct Tasks {
+    pub processes: u64 = 0
+    pub threads: u64 = 0
+    pub kernel: u64 = 0
+}
+
+pub struct Procs {
+    /// In no particular order. Processes that exited stay until their highlight ends.
+    pub list: Vec<Proc>
+    pub tasks: Tasks = Tasks {}
+    slots: Map<i32, u64>
+    users: Map<u32, str>
+    pids: Vec<i32>
+    dir: Vec<u8>
+    proc_fd: i32 = -1
+    me: u32 = 0
+    pub tck: f64 = 100.0
+    page: u64 = 4096
+    delayacct: bool = false
+    tick: u64 = 0
+    /// Seconds after boot of the sample before.
+    last_up: f64 = 0.0
+    /// Files that may still be kept open.
+    spare: u64 = 0
+}
+
+pub fn Procs.empty() -> Procs { Procs { list: [], slots: Map.new(), users: Map.new(), pids: [], dir: [] } }
+
+/// Replaces the whole list, for made-up processes.
+pub fn Procs.fill(mut s: Procs, move list: Vec<Proc>) {
+    s.slots.clear()
+    for i in 0..list.len() { s.slots.insert(list[i].pid, i) }
+    s.list = move list
+}
+
+pub fn Procs.new(mut buf: Scratch) -> Procs needs { C } {
+    let users: Map<u32, str> = Map.new()
+    if buf.load("/etc/passwd") {
+        let b = buf.bytes()
+        let at: u64 = 0
+        while at < b.len() {
+            let line = next_line(b, mut at)
+            let name = std.bytes.find_byte(line, 0, line.len(), ':')
+            if name == line.len() { continue }
+            let pw = std.bytes.find_byte(line, name + 1, line.len(), ':')
+            if pw < line.len() { users.insert(leading_number(line[pw + 1..]).to_u32(), lossy(line[0..name])) }
+        }
+    }
+    let tck = C.sysconf(2)
+    let page = C.sysconf(30)
+    Procs {
+        list: [],
+        slots: Map.new(),
+        users,
+        pids: [],
+        dir: std.Vec.zeroed_u8(32768),
+        proc_fd: open_read("/proc"),
+        me: C.getuid(),
+        tck: if tck > 0 { tck.to_f64() } else { 100.0 },
+        page: if page > 0 { page.to_u64() } else { 4096 },
+        delayacct: buf.number("/proc/sys/kernel/task_delayacct") == .Some(1),
+        spare: raise_file_limit(),
+    }
+}
+
+pub fn Procs.slot(s: Procs, pid: i32) -> Option<u64> { s.slots.get_cloned(pid) }
+
+priv fn proc_path(p: Proc, file: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(48)
+    out.push_str("/proc/")
+    push_number(mut out, p.tgid)
+    if p.pid != p.tgid {
+        out.push_str("/task/")
+        push_number(mut out, p.pid)
+    }
+    out.push_str(file)
+    out.push(0)
+    out
+}
+
+priv fn open_raw(path: Vec<u8>) -> i32 needs { C } {
+    C.openat(AT_FDCWD, path, 0o2000000, 0) catch { std.os.Errno { .. } => -1 }
+}
+
+/// Reads one of a process's files, keeping it open for the next time while there's room.
+priv fn Procs.read_kept(mut s: Procs, i: u64, memory: bool, mut buf: Scratch) -> bool needs { C } {
+    let fd = if memory { s.list[i].statm_fd } else { s.list[i].stat_fd }
+    if fd >= 0 { return buf.reload(fd) && buf.len > 0 }
+    let new = open_raw(proc_path(s.list[i], if memory { "/statm" } else { "/stat" }))
+    if new < 0 { return false }
+    let ok = buf.reload(new) && buf.len > 0
+    if s.spare == 0 {
+        close_fd(new)
+    } else {
+        s.spare -= 1
+        if memory { s.list[i].statm_fd = new } else { s.list[i].stat_fd = new }
+    }
+    ok
+}
+
+priv fn Procs.release(mut s: Procs, i: u64) needs { C } {
+    for fd in [s.list[i].stat_fd, s.list[i].statm_fd] {
+        if fd >= 0 {
+            close_fd(fd)
+            s.spare += 1
+        }
+    }
+    s.list[i].stat_fd = -1
+    s.list[i].statm_fd = -1
+}
+
+priv fn Procs.numbers_in(mut s: Procs, fd: i32) needs { C } {
+    s.pids.clear()
+    let pids: Vec<i32> = std.mem.replace(mut s.pids, [])
+    let _ = each_entry(fd, mut s.dir) { name =>
+        if std.text.is_ascii_digit(name[0]) { pids.push(leading_number(name).to_i32()) }
+    }
+    s.pids = move pids
+}
+
+pub fn Procs.user(mut s: Procs, uid: u32) -> str {
+    if s.users.get_cloned(uid) is .Some(name) { return name }
+    s.users.insert(uid, "$uid")
+    "$uid"
+}
+
+/// Takes a new sample. `list` is brought up to date in place.
+pub fn Procs.sample(mut s: Procs, w: Wants, mem_total: u64, mut buf: Scratch) needs { C } {
+    let at = now()
+    let up = uptime()
+    s.tick += 1
+    s.tasks = Tasks {}
+    s.numbers_in(s.proc_fd)
+    let pids = std.mem.replace(mut s.pids, [])
+    for pid in pids {
+        let i = s.visit(pid, pid, w, mem_total, at, mut buf)
+        if i == std.u64.MAX { continue }
+        if s.list[i].kind == .Kernel {
+            s.tasks.kernel += 1
+        } else {
+            s.tasks.processes += 1
+            s.tasks.threads += less(s.list[i].threads, 1)
+        }
+        if w.threads && s.list[i].kind == .Process && s.list[i].threads > 1 { s.visit_threads(i, w, mem_total, at, mut buf) }
+    }
+    s.pids = move pids
+    s.retire(w, at)
+    s.last_up = up
+}
+
+priv fn Procs.visit_threads(mut s: Procs, parent: u64, w: Wants, mem_total: u64, at: u64, mut buf: Scratch) needs { C } {
+    let tgid = s.list[parent].pid
+    let fd = open_raw(proc_path(s.list[parent], "/task"))
+    if fd < 0 { return }
+    s.numbers_in(fd)
+    close_fd(fd)
+    let tids = std.mem.replace(mut s.pids, [])
+    for tid in tids {
+        if tid == tgid { continue }
+        let i = s.visit(tid, tgid, w, mem_total, at, mut buf)
+        if i == std.u64.MAX { continue }
+        s.list[i].rss = s.list[parent].rss
+        s.list[i].virt = s.list[parent].virt
+        s.list[i].shared = s.list[parent].shared
+        s.list[i].mem_pct = s.list[parent].mem_pct
+    }
+}
+
+/// Brings one process up to date and returns where it is in `list`.
+priv fn Procs.visit(mut s: Procs, pid: i32, tgid: i32, w: Wants, mem_total: u64, at: u64, mut buf: Scratch) -> u64 needs { C } {
+    let known = s.slots.get_cloned(pid)
+    if known is .Some(i) {
+        if s.list[i].change != .Exiting && s.list[i].tgid == tgid {
+            // Kernel threads that aren't shown are only counted, and looked at now and then in case
+            // the pid went to something else.
+            if s.list[i].kind == .Kernel && !w.kernel && (s.tick + pid.to_u64()) % 10 != 0 {
+                s.list[i].seen = s.tick
+                return i
+            }
+            if s.read_kept(i, false, mut buf) && s.update(i, false, w, mem_total, at, mut buf) { return i }
+        }
+        s.release(i)
+        s.list[i] = Proc { pid, tgid }
+        return s.arrive(i, w, mem_total, at, mut buf)
+    }
+    let i = s.list.len()
+    s.list.push(Proc { pid, tgid })
+    s.slots.insert(pid, i)
+    s.arrive(i, w, mem_total, at, mut buf)
+}
+
+/// The first reading of a process.
+priv fn Procs.arrive(mut s: Procs, i: u64, w: Wants, mem_total: u64, at: u64, mut buf: Scratch) -> u64 needs { C } {
+    if !s.read_kept(i, false, mut buf) || !s.update(i, true, w, mem_total, at, mut buf) {
+        s.drop_at(i)
+        return std.u64.MAX
+    }
+    s.list[i].since = s.tick
+    s.list[i].changed_at = at
+    // Everything that was there at launch is old, and so are threads that were only just asked for.
+    if s.tick > 1 && w.highlight > 0 && s.list[i].start.to_f64() / s.tck >= s.last_up - 0.02 { s.list[i].change = .New }
+    i
+}
+
+priv fn Procs.drop_at(mut s: Procs, i: u64) needs { C } {
+    s.release(i)
+    let _ = s.slots.remove(s.list[i].pid)
+    let _ = try s.list.swap_remove(i)
+    if i < s.list.len() { s.slots.insert(s.list[i].pid, i) }
+}
+
+/// Takes in the `stat` that is in `buf`. False when the process is gone or is a different one.
+priv fn Procs.update(mut s: Procs, i: u64, first: bool, w: Wants, mem_total: u64, at: u64, mut buf: Scratch) -> bool needs { C } {
+    let .Some(st) = parse_stat(buf.bytes()) else { return false }
+    let pid = s.list[i].pid
+    if !first && st.start != s.list[i].start { return false }
+    let secs = less(at, s.list[i].read_at).to_f64() / SECOND.to_f64()
+    let thread = pid != s.list[i].tgid
+    let renamed = first || !std.bytes.eq(stat_name(buf.bytes()), s.list[i].comm)
+    if renamed { s.list[i].comm = lossy(stat_name(buf.bytes())) }
+    let kernel = st.flags & PF_KTHREAD != 0
+    s.list[i].kind = if thread { .Thread } else if kernel || st.ppid == 2 || pid == 2 { .Kernel } else { .Process }
+    s.list[i].cpu_pct = if first { 0.0 } else { per_second(st.ticks, s.list[i].ticks, secs) / s.tck * 100.0 }
+    if s.delayacct && s.list[i].kind == .Process {
+        let share = if first { 0.0 } else { per_second(st.blkio, s.list[i].blkio, secs) / s.tck * 100.0 }
+        s.list[i].io_wait = .Some(std.num.min(share, 100.0))
+    }
+    s.list[i].state = st.state
+    s.list[i].ppid = if thread { s.list[i].tgid } else { st.ppid }
+    s.list[i].tty = st.tty
+    s.list[i].ticks = st.ticks
+    s.list[i].priority = st.priority
+    s.list[i].nice = st.nice
+    s.list[i].threads = st.threads
+    s.list[i].start = st.start
+    s.list[i].last_cpu = st.processor
+    s.list[i].realtime = st.realtime
+    s.list[i].blkio = st.blkio
+    s.list[i].read_at = at
+    s.list[i].seen = s.tick
+    if s.list[i].change == .New && at >= s.list[i].changed_at + w.highlight * SECOND { s.list[i].change = .None }
+
+    // The owner can change just after a start, when a daemon gives up root, and hardly ever later.
+    let age = less(s.tick, s.list[i].since)
+    if first || renamed || age < 10 || (s.tick + pid.to_u64()) % 5 == 0 {
+        let raw: [u8; 256] = [0; 256]
+        let _ = C.statx(AT_FDCWD, proc_path(s.list[i], ""), 0, 8, mut raw) catch { std.os.Errno { .. } => return false }
+        let uid = std.bytes.load_u32_le(raw, 20)
+        if first || uid != s.list[i].uid {
+            s.list[i].uid = uid
+            s.list[i].user = s.user(uid)
+            s.list[i].mine = uid == s.me
+        }
+    }
+    if s.list[i].kind == .Process {
+        if renamed && buf_load(mut buf, proc_path(s.list[i], "/cmdline")) {
+            let (argv0, args) = parse_cmdline(buf.bytes())
+            s.list[i].argv0 = argv0
+            s.list[i].args = args
+        }
+        if first || renamed || (s.tick + pid.to_u64()) % 10 == 0 {
+            let link: [u8; 4096] = [0; 4096]
+            let n = C.readlinkat(AT_FDCWD, proc_path(s.list[i], "/exe"), mut link) catch { std.os.Errno { .. } => 0 }
+            s.list[i].exe_deleted = link[0..n.to_u64()].ends_with(b" (deleted)")
+        }
+        if s.read_kept(i, true, mut buf) {
+            let f: u64 = 0
+            s.list[i].virt = next_number(buf.bytes(), mut f) * s.page
+            s.list[i].rss = next_number(buf.bytes(), mut f) * s.page
+            s.list[i].shared = next_number(buf.bytes(), mut f) * s.page
+        }
+        s.list[i].mem_pct = if mem_total == 0 { 0.0 } else { s.list[i].rss.to_f64() * 100.0 / mem_total.to_f64() }
+        if w.io || w.pid == pid { s.update_io(i, at, mut buf) } else { s.list[i].io_at = 0 }
+    }
+    if s.list[i].kind != .Kernel && (w.ioprio || w.pid == pid) { s.list[i].ioprio = read_ioprio(pid) }
+    true
+}
+
+priv fn buf_load(mut buf: Scratch, path: Vec<u8>) -> bool needs { C } {
+    let fd = open_raw(path)
+    if fd < 0 { return false }
+    let ok = buf.reload(fd)
+    close_fd(fd)
+    ok
+}
+
+priv fn Procs.update_io(mut s: Procs, i: u64, at: u64, mut buf: Scratch) needs { C } {
+    let before = s.list[i].io_at
+    s.list[i].has_io = false
+    if !buf_load(mut buf, proc_path(s.list[i], "/io")) || buf.len == 0 { return }
+    let b = buf.bytes()
+    let r: u64 = 0
+    let w: u64 = 0
+    let f: u64 = 0
+    while f < b.len() {
+        let line = next_line(b, mut f)
+        if line.starts_with(b"read_bytes: ") { r = leading_number(line[12..]) }
+        if line.starts_with(b"write_bytes: ") { w = leading_number(line[13..]) }
+    }
+    let secs = if before == 0 { 0.0 } else { less(at, before).to_f64() / SECOND.to_f64() }
+    s.list[i].has_io = true
+    s.list[i].io_read = per_second(r, s.list[i].read_total, secs)
+    s.list[i].io_write = per_second(w, s.list[i].write_total, secs)
+    s.list[i].read_total = r
+    s.list[i].write_total = w
+    s.list[i].io_at = at
+}
+
+/// Marks what wasn't seen in this sample as gone, and forgets it once its highlight is over.
+priv fn Procs.retire(mut s: Procs, w: Wants, at: u64) needs { C } {
+    let i: u64 = 0
+    while i < s.list.len() {
+        if s.list[i].seen == s.tick {
+            i += 1
+            continue
+        }
+        if s.list[i].change != .Exiting {
+            s.release(i)
+            s.list[i].change = .Exiting
+            s.list[i].changed_at = at
+            s.list[i].cpu_pct = 0.0
+            s.list[i].io_read = 0.0
+            s.list[i].io_write = 0.0
+        }
+        // Threads that are no longer asked for haven't exited.
+        let unasked = s.list[i].kind == .Thread && !w.threads
+        if unasked || at >= s.list[i].changed_at + w.highlight * SECOND { s.drop_at(i) } else { i += 1 }
+    }
+}
+
+const STAT_LINE: [u8; 181] = b"1150 (pipe wire) S 1 1150 1150 0 -1 4194560 3442 0 0 0 4210 1247 0 0 9 -11 4 0 2512 128339968 4124 18446744073709551615 1 1 0 0 0 0 0 4096 17663 0 0 0 17 5 0 0 7 0 0 0 0 0 0 0 0 0 0"
+
+test "the fields of a stat line" {
+    let .Some(s) = parse_stat(STAT_LINE) else {
+        assert false
+        return
+    }
+    assert lossy(stat_name(STAT_LINE)) == "pipe wire"
+    assert s.state == 'S' && s.ppid == 1 && s.ticks == 5457
+    assert s.priority == 9 && s.nice == -11 && s.threads == 4 && s.start == 2512
+    assert s.processor == 5 && s.blkio == 7 && !s.realtime
+}
+
+test "command lines" {
+    assert parse_cmdline(b"/usr/bin/firefox\x00-contentproc\x00-x\x00") == ("/usr/bin/firefox", "-contentproc -x")
+    let p = Proc { pid: 1, tgid: 1, argv0: "/usr/bin/firefox", args: "--profile x", comm: "x" }
+    assert p.name() == "firefox" && p.rest() == " --profile x"
+    p = Proc { pid: 1, tgid: 1, argv0: "avahi-daemon: running [unix.local]", comm: "x" }
+    assert p.name() == "avahi-daemon" && p.rest() == ": running [unix.local]"
+    p = Proc { pid: 1, tgid: 1, comm: "x" }
+    assert p.name() == "x"
+}

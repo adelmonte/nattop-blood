@@ -1,0 +1,217 @@
+/// Every column of the process tables: config name, header, width, meaning and sort order. The help,
+/// the column picker and the sort picker all read from here.
+namespace nattop
+
+@derive(Copy, Eq)
+pub enum Col {
+    Pid
+    Ppid
+    User
+    State
+    Nice
+    Priority
+    Threads
+    Cpu
+    MemPct
+    Memory
+    Virtual
+    Shared
+    CpuTime
+    Started
+    Core
+    IoRead
+    IoWrite
+    IoRate
+    IoReadTotal
+    IoWriteTotal
+    IoWait
+    IoPriority
+    Gpu
+    GpuMem
+    Command
+}
+
+/// Column, config name, title, width, meaning, and whether the biggest come first.
+pub const COLUMNS: [(Col, str, str, u64, str, bool); 25] = [
+    (.Pid, "pid", "PID", 7,
+        "Process ID: the number used to identify (and signal) the process", false),
+    (.Ppid, "ppid", "Parent", 7,
+        "PID of the process that started this one", false),
+    (.User, "user", "User", 9,
+        "Account the process runs as", false),
+    (.State, "state", "State", 9,
+        "running, sleeping (waiting for work), disk wait (blocked on I/O), stopped, zombie (exited, not yet reaped) or idle", false),
+    (.Nice, "nice", "Nice", 5,
+        "Politeness from -20 to 19: higher = gives way to others, lower = gets more CPU. 0 is normal", false),
+    (.Priority, "priority", "Priority", 9,
+        "Kernel scheduling priority. 20 is normal, lower runs first, RT = realtime", false),
+    (.Threads, "threads", "Threads", 8,
+        "Number of threads in the process", true),
+    (.Cpu, "cpu", "CPU%", 6,
+        "Share of CPU used since the last refresh (see normalize_cpu in config)", true),
+    (.MemPct, "mem", "Mem%", 5,
+        "Share of total RAM this process has resident", true),
+    (.Memory, "memory", "Memory", 7,
+        "Resident memory (RSS): RAM actually in use, including shared libraries", true),
+    (.Virtual, "virtual", "Virtual", 8,
+        "Virtual size: all address space reserved, most of it usually unused", true),
+    (.Shared, "shared", "Shared", 7,
+        "Part of the resident memory that is shared with other processes (libraries, shm)", true),
+    (.CpuTime, "cpu_time", "CPU time", 9,
+        "Total CPU time used since the process started", true),
+    (.Started, "started", "Started", 8,
+        "When the process started (time today, date otherwise)", true),
+    (.Core, "core", "Core", 5,
+        "CPU core the process last ran on", false),
+    (.IoRead, "read", "Read/s", 8,
+        "Bytes read from storage per second (cache hits don't count)", true),
+    (.IoWrite, "write", "Write/s", 8,
+        "Bytes written to storage per second", true),
+    (.IoRate, "io", "Disk I/O", 9,
+        "Read + write per second", true),
+    (.IoReadTotal, "read_total", "Read", 8,
+        "Bytes read from storage since start", true),
+    (.IoWriteTotal, "write_total", "Written", 8,
+        "Bytes written to storage since start", true),
+    (.IoWait, "io_wait", "I/O wait", 9,
+        "Time spent blocked waiting for disk; needs `sysctl kernel.task_delayacct=1`", true),
+    (.IoPriority, "io_priority", "I/O prio", 10,
+        "Disk scheduling class and level: realtime, normal 0-7 (0 first) or idle (only when the disk is free)", false),
+    (.Gpu, "gpu", "GPU%", 5,
+        "Busiest GPU engine this process is using", true),
+    (.GpuMem, "gpu_mem", "GPU mem", 8,
+        "GPU memory held by this process", true),
+    (.Command, "command", "Command", 0,
+        "Program name (highlighted) and its arguments", false),
+]
+
+// Indexing a constant table copies all of it, so these go through it once.
+pub fn Col.key(c: Col) -> str {
+    for x in COLUMNS {
+        if x.0 == c { return x.1.clone() }
+    }
+    ""
+}
+
+pub fn Col.title(c: Col) -> str {
+    for x in COLUMNS {
+        if x.0 == c { return x.2.clone() }
+    }
+    ""
+}
+
+pub fn Col.width(c: Col) -> u64 {
+    for x in COLUMNS {
+        if x.0 == c { return x.3 }
+    }
+    0
+}
+
+pub fn Col.about(c: Col) -> str {
+    for x in COLUMNS {
+        if x.0 == c { return x.4.clone() }
+    }
+    ""
+}
+
+pub fn Col.biggest_first(c: Col) -> bool {
+    for x in COLUMNS {
+        if x.0 == c { return x.5 }
+    }
+    false
+}
+
+pub fn column_named(key: str) -> Option<Col> {
+    for c in COLUMNS {
+        if c.1 == key { return .Some(c.0) }
+    }
+    .None
+}
+
+pub fn Col.right_aligned(c: Col) -> bool { !(c is .User | .State | .Command | .IoPriority | .Started) }
+
+/// The columns with these names. The command is what makes a row recognisable, so it's always
+/// there, and always last.
+pub fn parse_columns(keys: Vec<str>, section: str, mut warnings: Vec<str>) -> Vec<Col> {
+    let out: Vec<Col> = []
+    for k in keys {
+        match column_named(k) {
+            .Some(c) => if !(c is .Command) && !out.contains(c) { out.push(c) },
+            .None => warnings.push("[$section] unknown column '$k'"),
+        }
+    }
+    out.push(.Command)
+    out
+}
+
+test "column names are unique and titles leave room for the sort arrow" {
+    for i in 0..COLUMNS.len() {
+        let c = COLUMNS[i].0
+        assert column_named(c.key()) == .Some(c)
+        assert c is .Command || c.title().len() < c.width()
+    }
+}
+
+test "the command is always the last column" {
+    let w: Vec<str> = []
+    assert parse_columns(["command", "pid", "bogus"], "processes", mut w) == [Col.Pid, Col.Command]
+    assert w.len() == 1
+}
+
+priv fn state_rank(c: u8) -> u64 {
+    match c {
+        'R' => 0,
+        'D' => 1,
+        'S' => 2,
+        'T' => 3,
+        't' => 3,
+        'Z' => 4,
+        'I' => 5,
+        _ => 6,
+    }
+}
+
+/// What a process is sorted by in this column. Text columns are compared on their own.
+priv fn Col.rank(c: Col, p: Proc) -> f64 {
+    match c {
+        .Ppid => p.ppid.to_f64(),
+        .State => state_rank(p.state).to_f64(),
+        .Nice => p.nice.to_f64(),
+        .Priority => p.priority.to_f64(),
+        .Threads => p.threads.to_f64(),
+        .Cpu => p.cpu_pct,
+        .MemPct => p.rss.to_f64(),
+        .Memory => p.rss.to_f64(),
+        .Virtual => p.virt.to_f64(),
+        .Shared => p.shared.to_f64(),
+        .CpuTime => p.ticks.to_f64(),
+        .Started => p.start.to_f64(),
+        .Core => p.last_cpu.to_f64(),
+        .IoRead => if p.has_io { p.io_read } else { -1.0 },
+        .IoWrite => if p.has_io { p.io_write } else { -1.0 },
+        .IoRate => p.io_rate() ?? -1.0,
+        .IoReadTotal => if p.has_io { p.read_total.to_f64() } else { -1.0 },
+        .IoWriteTotal => if p.has_io { p.write_total.to_f64() } else { -1.0 },
+        .IoWait => p.io_wait ?? -1.0,
+        .IoPriority => if p.ioprio is .Some(io) { io.rank().to_f64() } else { -1.0 },
+        .Gpu => p.gpu_pct ?? -1.0,
+        .GpuMem => if p.gpu_pct is .Some(_) { p.gpu_mem.to_f64() } else { -1.0 },
+        _ => p.pid.to_f64(),
+    }
+}
+
+/// Indexes of `rows` into `procs`, sorted by a column and then by pid.
+pub fn sort_rows(mut rows: Vec<u64>, procs: Vec<Proc>, c: Col, descending: bool) {
+    let text = c is .User | .Command
+    let keys: Vec<(f64, str, i32, u64)> = []
+    for i in rows {
+        let name = if !text { "" } else if c is .User { procs[i].user.clone() } else { std.text.lower(procs[i].name()) }
+        keys.push((if text { 0.0 } else { c.rank(procs[i]) }, name, procs[i].pid, i))
+    }
+    keys.sort_by { a, b =>
+        let o = if text { a.1.cmp(b.1) } else if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
+        if o is .Equal { a.2.cmp(b.2) } else if descending { o.reverse() } else { o }
+    }
+    rows.clear()
+    for k in keys { rows.push(k.3) }
+}

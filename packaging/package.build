@@ -1,0 +1,35 @@
+# Maintainer: adelmonte
+pkgname=nattop-blood
+pkgver=0.1.0
+pkgrel=2
+pkgdesc='Process and system monitor for the terminal, in Blood'
+arch=('x86_64')
+url='https://github.com/adelmonte/nattop-blood'
+license=('GPL-3.0-or-later')
+depends=('glibc')
+makedepends=('blood')
+optdepends=('hwdata: GPU model names')
+# The repository is private, so the source is a local tarball made with
+#   git archive --prefix=nattop-blood-$pkgver/ -o packaging/nattop-blood-$pkgver.tar.gz v$pkgver
+source=("$pkgname-$pkgver.tar.gz")
+sha256sums=('87ce5139af0a230c2a16d56a0feb2b025afdea0373a3722193f6a993fa6a4c79')
+options=('!lto')
+
+build() {
+  cd "$pkgname-$pkgver"
+  export HOME="$srcdir/home"
+  blood build -o out/nattop-blood
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export HOME="$srcdir/home"
+  blood test --release
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 out/nattop-blood "$pkgdir/usr/bin/nattop-blood"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

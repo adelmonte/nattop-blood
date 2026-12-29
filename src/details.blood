@@ -1,0 +1,131 @@
+/// Everything about one process, read when its details are opened.
+namespace nattop
+
+pub struct Details {
+    pub exe: str = ""
+    pub cwd: str = ""
+    pub cgroup: str = ""
+    /// Keys and values of `/proc/<pid>/status`.
+    pub status: Vec<(str, str)>
+    pub env: Vec<str>
+    /// Open files, and what they are.
+    pub files: Vec<(u64, str)>
+    /// What's in memory, the biggest first.
+    pub maps: Vec<(str, u64)>
+    pub limits: Vec<str>
+    pub sched: str = ""
+    pub errors: Vec<str>
+}
+
+pub fn Details.empty() -> Details { Details { status: [], env: [], files: [], maps: [], limits: [], errors: [] } }
+
+pub fn Details.get(d: Details, key: str) -> Option<str> {
+    for s in d.status {
+        if s.0 == key { return .Some(s.1.clone()) }
+    }
+    .None
+}
+
+/// Whether a line of smaps starts a mapping: `7f00-7f01 r--p …`.
+priv fn starts_mapping(line: [u8]) -> bool {
+    for c in line {
+        if c == '-' { return true }
+        if !std.text.is_ascii_digit(c) && !(c >= 'a' && c <= 'f') { return false }
+    }
+    false
+}
+
+priv fn read_maps(pid: i32, mut buf: Scratch) -> Vec<(str, u64)> needs { C } {
+    let out: Vec<(str, u64)> = []
+    if !buf.load("/proc/$pid/smaps") { return out }
+    let by: Map<str, u64> = Map.new()
+    let name = ""
+    let b = buf.bytes()
+    let at: u64 = 0
+    while at < b.len() {
+        let line = next_line(b, mut at)
+        if line.starts_with(b"Rss:") {
+            let f: u64 = 4
+            let kb = next_number(line, mut f)
+            if kb > 0 { by.insert(name.clone(), (by.get_cloned(name) ?? 0) + kb * 1024) }
+        } else if starts_mapping(line) {
+            let f: u64 = 0
+            skip_fields(line, mut f, 5)
+            let n = next_field(line, mut f)
+            name = if n.is_empty() { "[anonymous]" } else { lossy(n) }
+        }
+    }
+    by.for_each { k, v => out.push((k.clone(), v)) }
+    out.sort_by { a, b => if a.1 == b.1 { a.0.cmp(b.0) } else { b.1.cmp(a.1) } }
+    out
+}
+
+pub fn read_details(pid: i32, mut buf: Scratch) -> Details needs { C } {
+    let base = "/proc/$pid"
+    let d = Details.empty()
+    d.exe = read_link("$base/exe") ?? "—"
+    d.cwd = read_link("$base/cwd") ?? "—"
+    if buf.load("$base/cgroup") {
+        let b = buf.bytes()
+        let at: u64 = 0
+        while at < b.len() {
+            let line = next_line(b, mut at)
+            let one = std.bytes.find_byte(line, 0, line.len(), ':')
+            let two = if one < line.len() { std.bytes.find_byte(line, one + 1, line.len(), ':') } else { one }
+            if !d.cgroup.is_empty() { d.cgroup.push(" ") }
+            d.cgroup.push(lossy(if two < line.len() { line[two + 1..] } else { line }))
+        }
+    }
+    if buf.load("$base/status") {
+        let b = buf.bytes()
+        let at: u64 = 0
+        while at < b.len() {
+            let line = next_line(b, mut at)
+            let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+            if colon < line.len() { d.status.push((lossy(line[0..colon]), lossy(std.bytes.trim_ascii(line[colon + 1..])).replace("\t", " "))) }
+        }
+    }
+    if buf.load("$base/environ") {
+        for v in lossy(buf.bytes()).split("\0") {
+            if !v.is_empty() { d.env.push(v.clone()) }
+        }
+        d.env.sort()
+    } else {
+        d.errors.push("environment: permission denied")
+    }
+    let fd = open_read("$base/fd")
+    if fd >= 0 {
+        let dir = std.Vec.zeroed_u8(32768)
+        let _ = each_entry(fd, mut dir) { name =>
+            let n = leading_number(name)
+            d.files.push((n, read_link("$base/fd/$n") ?? "—"))
+        }
+        close_fd(fd)
+        d.files.sort_by { a, b => a.0.cmp(b.0) }
+    } else {
+        d.errors.push("open files: permission denied")
+    }
+    d.maps = read_maps(pid, mut buf)
+    if buf.load("$base/limits") { d.limits = buf.text().lines() }
+    if buf.load("$base/sched") {
+        let b = buf.bytes()
+        let at = std.bytes.find(b, 0, b.len(), b"\npolicy")
+        if at < b.len() {
+            at += 1
+            let line = next_line(b, mut at)
+            let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+            let policy = lossy(std.bytes.trim_ascii(line[std.num.min(colon + 1, line.len())..]))
+            d.sched = match policy {
+                "0" => "normal (CFS/EEVDF)",
+                "1" => "FIFO (realtime)",
+                "2" => "round-robin (realtime)",
+                "3" => "batch",
+                "5" => "idle",
+                "6" => "deadline",
+                "7" => "sched_ext",
+                _ => policy.clone(),
+            }
+        }
+    }
+    d
+}

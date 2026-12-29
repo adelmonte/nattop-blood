@@ -1,0 +1,389 @@
+/// The machine as a whole: CPU, memory, disks and pressure.
+namespace nattop
+
+@derive(Copy)
+pub struct CpuTimes {
+    user: u64 = 0
+    system: u64 = 0
+    idle: u64 = 0
+    iowait: u64 = 0
+    steal: u64 = 0
+}
+
+priv fn CpuTimes.total(t: CpuTimes) -> u64 { t.user + t.system + t.idle + t.iowait + t.steal }
+
+/// Percentages are of the whole machine, or of one core.
+pub struct Cpu {
+    pub total: f64 = 0.0
+    pub user: f64 = 0.0
+    pub system: f64 = 0.0
+    pub iowait: f64 = 0.0
+    pub cores: Vec<f64>
+    /// The clock of each core in MHz, 0 when it isn't known.
+    pub freqs: Vec<u64>
+    pub model: str = ""
+    pub running: u64 = 0
+    pub blocked: u64 = 0
+    fd: i32 = -1
+    freq_fds: Vec<i32>
+    before: Vec<CpuTimes>
+}
+
+pub fn Cpu.empty() -> Cpu { Cpu { cores: [], freqs: [], freq_fds: [], before: [] } }
+
+pub fn Cpu.new(mut buf: Scratch) -> Cpu needs { C } {
+    let c = Cpu.empty()
+    c.fd = open_read("/proc/stat")
+    if buf.load("/proc/cpuinfo") {
+        let b = buf.bytes()
+        let at = std.bytes.find(b, 0, b.len(), b"model name")
+        let line = next_line(b, mut at)
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon < line.len() { c.model = lossy(std.bytes.trim_ascii(line[colon + 1..])) }
+    }
+    c
+}
+
+pub fn Cpu.avg_freq(c: Cpu) -> u64 {
+    let sum: u64 = 0
+    let n: u64 = 0
+    for f in c.freqs {
+        if f > 0 {
+            sum += f
+            n += 1
+        }
+    }
+    if n == 0 { 0 } else { sum / n }
+}
+
+priv fn share(part: u64, total: u64) -> f64 {
+    if total == 0 { 0.0 } else { std.num.min(part.to_f64() * 100.0 / total.to_f64(), 100.0) }
+}
+
+pub fn Cpu.take(mut c: Cpu, b: [u8]) {
+    let at: u64 = 0
+    let i: u64 = 0
+    while at < b.len() {
+        let from = at
+        let line = next_line(b, mut at)
+        if line.starts_with(b"cpu") {
+            let f: u64 = 0
+            skip_fields(line, mut f, 1)
+            let t = CpuTimes { user: next_number(line, mut f) + next_number(line, mut f) }
+            t.system = next_number(line, mut f)
+            t.idle = next_number(line, mut f)
+            t.iowait = next_number(line, mut f)
+            t.system += next_number(line, mut f) + next_number(line, mut f)
+            t.steal = next_number(line, mut f)
+            c.count(i, t)
+            i += 1
+            // The interrupt counts after the cores are by far the longest line, and aren't needed.
+            if at < b.len() && b[at] == 'i' { at = std.bytes.find(b, at, b.len(), b"\nprocs_") }
+        } else if line.starts_with(b"procs_running ") {
+            c.running = leading_number(line[14..])
+        } else if line.starts_with(b"procs_blocked ") {
+            c.blocked = leading_number(line[14..])
+            return
+        }
+        if at == from { at += 1 }
+    }
+}
+
+priv fn Cpu.count(mut c: Cpu, i: u64, t: CpuTimes) {
+    if i >= c.before.len() {
+        c.before.push(CpuTimes {})
+        if i > 0 {
+            c.cores.push(0.0)
+            c.freqs.push(0)
+        }
+    }
+    let p = c.before[i]
+    let total = less(t.total(), p.total())
+    let busy = share(less(total, less(t.idle + t.iowait, p.idle + p.iowait)), total)
+    if i == 0 {
+        c.total = busy
+        c.user = share(less(t.user, p.user), total)
+        c.system = share(less(t.system, p.system), total)
+        c.iowait = share(less(t.iowait, p.iowait), total)
+    } else {
+        c.cores[i - 1] = busy
+    }
+    c.before[i] = t
+}
+
+pub fn Cpu.sample(mut c: Cpu, mut buf: Scratch) needs { C } {
+    if buf.reload(c.fd) { c.take(buf.bytes()) }
+    while c.freq_fds.len() < c.cores.len() {
+        c.freq_fds.push(open_read("/sys/devices/system/cpu/cpu${c.freq_fds.len()}/cpufreq/scaling_cur_freq"))
+    }
+    for i in 0..c.cores.len() {
+        if c.freq_fds[i] >= 0 && buf.reload(c.freq_fds[i]) { c.freqs[i] = leading_number(buf.bytes()) / 1000 }
+    }
+}
+
+/// In bytes. What's used is everything that isn't free, buffers or cache that can be dropped, as
+/// in htop.
+@derive(Copy)
+pub struct Mem {
+    pub total: u64 = 0
+    pub used: u64 = 0
+    pub buffers: u64 = 0
+    pub cache: u64 = 0
+    pub shared: u64 = 0
+    pub available: u64 = 0
+    pub swap_total: u64 = 0
+    pub swap_used: u64 = 0
+    pub zswap: u64 = 0
+    pub zswapped: u64 = 0
+    pub dirty: u64 = 0
+    pub writeback: u64 = 0
+}
+
+pub fn percent_of(part: u64, total: u64) -> f64 { if total == 0 { 0.0 } else { part.to_f64() * 100.0 / total.to_f64() } }
+pub fn Mem.used_pct(m: Mem) -> f64 { percent_of(m.used, m.total) }
+pub fn Mem.swap_pct(m: Mem) -> f64 { percent_of(m.swap_used, m.swap_total) }
+
+pub fn parse_mem(b: [u8]) -> Mem {
+    let m = Mem {}
+    let free: u64 = 0
+    let swap_free: u64 = 0
+    let at: u64 = 0
+    while at < b.len() {
+        let line = next_line(b, mut at)
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        let f = std.num.min(colon + 1, line.len())
+        let v = next_number(line, mut f) * 1024
+        match lossy(line[0..colon]) {
+            "MemTotal" => m.total = v,
+            "MemFree" => free = v,
+            "MemAvailable" => m.available = v,
+            "Buffers" => m.buffers = v,
+            "Cached" => m.cache += v,
+            "SReclaimable" => m.cache += v,
+            "Shmem" => m.shared = v,
+            "SwapTotal" => m.swap_total = v,
+            "SwapFree" => swap_free += v,
+            "SwapCached" => swap_free += v,
+            "Zswap" => m.zswap = v,
+            "Zswapped" => m.zswapped = v,
+            "Dirty" => m.dirty = v,
+            "Writeback" => m.writeback = v,
+            _ => {},
+        }
+    }
+    m.cache = less(m.cache, m.shared)
+    m.used = less(m.total, free + m.buffers + m.cache)
+    m.swap_used = less(m.swap_total, swap_free)
+    m
+}
+
+pub struct Disk {
+    pub name: str
+    pub model: str = ""
+    pub size: u64 = 0
+    pub read_bps: f64 = 0.0
+    pub write_bps: f64 = 0.0
+    /// Share of the time that something was being read or written.
+    pub busy: f64 = 0.0
+    read: u64 = 0
+    written: u64 = 0
+    ticks: u64 = 0
+    seen: u64 = 0
+}
+
+/// Layers on top of other disks would count everything twice.
+priv fn Disk.is_layer(d: Disk) -> bool { d.name.starts_with("dm-") || d.name.starts_with("md") || d.name.starts_with("zram") }
+
+pub struct Disks {
+    pub list: Vec<Disk>
+    /// Names that aren't whole disks, such as partitions.
+    skip: Set<str>
+    fd: i32 = -1
+    at: u64 = 0
+    tick: u64 = 0
+}
+
+pub fn Disks.empty() -> Disks { Disks { list: [], skip: Set.new() } }
+
+pub fn Disks.read_bps(d: Disks) -> f64 {
+    let sum = 0.0
+    for x in d.list {
+        if !x.is_layer() { sum += x.read_bps }
+    }
+    sum
+}
+
+pub fn Disks.write_bps(d: Disks) -> f64 {
+    let sum = 0.0
+    for x in d.list {
+        if !x.is_layer() { sum += x.write_bps }
+    }
+    sum
+}
+
+pub fn Disks.sample(mut d: Disks, mut buf: Scratch, mut other: Scratch) needs { C } {
+    if d.fd < 0 { d.fd = open_read("/proc/diskstats") }
+    if !buf.reload(d.fd) { return }
+    let at = now()
+    let secs = if d.at == 0 { 0.0 } else { less(at, d.at).to_f64() / SECOND.to_f64() }
+    d.at = at
+    d.tick += 1
+    let b = buf.bytes()
+    let pos: u64 = 0
+    while pos < b.len() {
+        let line = next_line(b, mut pos)
+        let f: u64 = 0
+        skip_fields(line, mut f, 2)
+        let name = lossy(next_field(line, mut f))
+        if d.skip.contains(name) { continue }
+        skip_fields(line, mut f, 2)
+        let read = next_number(line, mut f) * 512
+        skip_fields(line, mut f, 3)
+        let written = next_number(line, mut f) * 512
+        skip_fields(line, mut f, 2)
+        let ticks = next_number(line, mut f)
+        let i: u64 = 0
+        while i < d.list.len() && d.list[i].name != name { i += 1 }
+        if i == d.list.len() {
+            let whole = !name.starts_with("loop") && !name.starts_with("ram") && !name.starts_with("fd") && exists("/sys/block/$name")
+            if !whole {
+                let _ = d.skip.insert(move name)
+                continue
+            }
+            let model = other.line("/sys/block/$name/device/model") ?? other.line("/sys/block/$name/dm/name") ?? ""
+            d.list.push(Disk { name, model, read, written, ticks })
+        }
+        if d.list[i].size == 0 || d.tick % 5 == 0 { d.list[i].size = (other.number("/sys/block/${d.list[i].name}/size") ?? 0) * 512 }
+        d.list[i].read_bps = per_second(read, d.list[i].read, secs)
+        d.list[i].write_bps = per_second(written, d.list[i].written, secs)
+        d.list[i].busy = std.num.min(per_second(ticks, d.list[i].ticks, secs) / 10.0, 100.0)
+        d.list[i].read = read
+        d.list[i].written = written
+        d.list[i].ticks = ticks
+        d.list[i].seen = d.tick
+    }
+    let tick = d.tick
+    d.list.retain { x => x.seen == tick }
+}
+
+pub struct Mount {
+    pub device: str
+    pub path: str
+    pub fs: str
+    pub total: u64 = 0
+    pub used: u64 = 0
+    pub avail: u64 = 0
+}
+
+const REAL_FS: [str; 19] = [
+    "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "vfat", "exfat", "ntfs", "ntfs3", "zfs", "bcachefs", "jfs",
+    "reiserfs", "fuseblk", "nfs", "nfs4", "cifs", "smb3",
+]
+
+/// Undoes the octal escapes of mount paths: `\040` is a space.
+pub fn unescape_octal(b: [u8]) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' && i + 3 < b.len() && b[i + 1] >= '0' && b[i + 1] < '4' && b[i + 2] >= '0' && b[i + 2] < '8' && b[i + 3] >= '0' && b[i + 3] < '8' {
+            out.push((b[i + 1] - '0') * 64 + (b[i + 2] - '0') * 8 + (b[i + 3] - '0'))
+            i += 4
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    lossy(out)
+}
+
+pub fn read_mounts(mut buf: Scratch) -> Vec<Mount> needs { C } {
+    let out: Vec<Mount> = []
+    if !buf.load("/proc/self/mounts") { return out }
+    let b = buf.bytes()
+    let at: u64 = 0
+    while at < b.len() {
+        let line = next_line(b, mut at)
+        let f: u64 = 0
+        let device = unescape_octal(next_field(line, mut f))
+        let path = unescape_octal(next_field(line, mut f))
+        let fs = lossy(next_field(line, mut f))
+        let real = false
+        for r in REAL_FS { real = real || r == fs }
+        if !real { continue }
+        // One device mounted many times, as with btrfs subvolumes, is shown once by its shortest path.
+        let again = false
+        for m in mut out {
+            if m.device == device {
+                again = true
+                if path.len() < m.path.len() { m.path = path.clone() }
+            }
+        }
+        if again { continue }
+        let v: [u64; 16] = [0; 16]
+        if (try C.statvfs(c_string(path), mut v)).is_err() { continue }
+        out.push(Mount { device, path, fs, total: v[2] * v[1], used: less(v[2], v[3]) * v[1], avail: v[4] * v[1] })
+    }
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}
+
+/// Share of the last 10, 60 and 300 seconds that tasks were stalled.
+@derive(Copy)
+pub struct Stall {
+    pub avg10: f64 = 0.0
+    pub avg60: f64 = 0.0
+    pub avg300: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct Pressure {
+    pub some: Stall
+    pub full: Option<Stall> = .None
+}
+
+priv fn parse_stall(line: [u8]) -> Stall {
+    let f: u64 = 0
+    skip_fields(line, mut f, 1)
+    let v: [f64; 3] = [0.0; 3]
+    for i in 0..3 {
+        let field = next_field(line, mut f)
+        v[i] = decimal(field[std.num.min(std.bytes.find_byte(field, 0, field.len(), '=') + 1, field.len())..])
+    }
+    Stall { avg10: v[0], avg60: v[1], avg300: v[2] }
+}
+
+pub fn parse_pressure(b: [u8]) -> Option<Pressure> {
+    let some: Option<Stall> = .None
+    let full: Option<Stall> = .None
+    let at: u64 = 0
+    while at < b.len() {
+        let line = next_line(b, mut at)
+        if line.starts_with(b"some") { some = .Some(parse_stall(line)) }
+        if line.starts_with(b"full") { full = .Some(parse_stall(line)) }
+    }
+    let .Some(s) = some else { return .None }
+    .Some(Pressure { some: s, full })
+}
+
+test "cpu use is the difference between two readings" {
+    let c = Cpu.empty()
+    c.take(b"cpu  100 0 100 800 0 0 0 0 0 0\ncpu0 50 0 50 400 0 0 0 0 0 0\ncpu1 50 0 50 400 0 0 0 0 0 0\nintr 5 6\nctxt 1\nprocs_running 3\nprocs_blocked 1\nsoftirq 3\n")
+    assert c.cores.len() == 2 && c.running == 3 && c.blocked == 1
+    c.take(b"cpu  200 0 200 1000 0 0 0 0 0 0\ncpu0 150 0 50 500 0 0 0 0 0 0\ncpu1 50 0 150 500 0 0 0 0 0 0\n")
+    assert c.total == 50.0 && c.user == 25.0 && c.system == 25.0 && c.cores == [50.0, 50.0]
+}
+
+test "used memory leaves out the cache" {
+    let m = parse_mem(b"MemTotal: 1000 kB\nMemFree: 100 kB\nBuffers: 50 kB\nCached: 300 kB\nSReclaimable: 50 kB\nShmem: 100 kB\nSwapTotal: 200 kB\nSwapFree: 150 kB\n")
+    assert m.cache == 250 * 1024 && m.used == 600 * 1024 && m.swap_used == 50 * 1024
+}
+
+test "mount paths" {
+    assert unescape_octal(b"/mnt/my\\040disk") == "/mnt/my disk"
+    assert unescape_octal(b"/end\\04") == "/end\\04"
+}
+
+test "pressure" {
+    let p = parse_pressure(b"some avg10=1.50 avg60=0.01 avg300=0.00 total=499159816\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
+    assert match p { .Some(x) => x.some.avg10 == 1.5 && x.some.avg60 == 0.01 && x.full.is_some(), _ => false }
+}

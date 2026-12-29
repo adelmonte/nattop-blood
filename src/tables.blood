@@ -1,0 +1,243 @@
+/// The process table of the Processes, Disk and GPU tabs.
+namespace nattop
+
+/// The columns that fit, leaving at least 20 cells for the command.
+priv fn fitting(cols: Vec<Col>, w: u64) -> Vec<Col> {
+    let v = cols.clone()
+    loop {
+        let need: u64 = 20
+        for c in v {
+            if !(c is .Command) { need += c.width() + 1 }
+        }
+        if need <= w || v.len() < 2 { return v }
+        let _ = try v.remove(v.len() - 2)
+    }
+}
+
+/// Text in the middle of an area, for when there's nothing to show.
+pub fn draw_empty(mut g: Grid, r: Rect, t: Theme, title: str, hint: str) {
+    let lines: Vec<(str, Style)> = [(title.clone(), t.warning().with(BOLD)), ("", Style {})]
+    if !hint.is_empty() {
+        for l in wrap(hint, less(r.w, 4)) { lines.push((l.clone(), t.faint())) }
+    }
+    let box = centered(r, less(r.w, 4), if hint.is_empty() { 2 } else { 3 })
+    for i in 0..std.num.min(box.h, lines.len()) {
+        let _ = g.text(box.x + less(box.w, width(lines[i].0)) / 2, box.y + i, box.right(), lines[i].0, lines[i].1)
+    }
+}
+
+pub fn sort_arrow(title: str, sorted: bool, descending: bool) -> str {
+    let s = title.clone()
+    if sorted { s.push(if descending { "▾" } else { "▴" }) }
+    s
+}
+
+/// Scrolls a list so that row `at` is in view.
+pub fn keep_in_view(mut offset: u64, at: u64, rows: u64, h: u64) {
+    if at < offset { offset = at } else if at >= offset + h { offset = at + 1 - h }
+    offset = std.num.min(offset, less(rows, h))
+}
+
+pub fn App.draw_table(mut a: App, mut g: Grid, r: Rect, t: u64) needs { C } {
+    if r.h < 2 { return }
+    let th = a.theme
+    let cols = fitting(a.tables[t].cols, r.w)
+    let widths: Vec<u64> = []
+    for c in cols { widths.push(c.width()) }
+    g.paint(r.row(0), th.header())
+    let x = r.x
+    for c in cols {
+        let w = if c is .Command { less(r.right(), x) } else { c.width() }
+        let sorted = c == a.tables[t].sort
+        let title = sort_arrow(c.title(), sorted, a.tables[t].descending)
+        let text = truncate(if c.right_aligned() { pad_start(title, w) } else { pad_end(title, w) }, w)
+        let area = Rect { x, y: r.y, w: std.num.min(w, less(r.right(), x)), h: 1 }
+        let _ = g.text(x, r.y, area.right(), text, if sorted { th.sorted_header() } else { th.header() })
+        a.area(area, .Header(c))
+        x += w + 1
+    }
+    let body = r.below(1)
+    if a.rows.is_empty() {
+        let hint = if a.filter.on || a.user_filter is .Some(_) { "Esc clears the filter." } else if a.tables[t].active_only { "Press a to show all processes." } else { "" }
+        draw_empty(mut g, body, th, "Nothing to show", hint)
+        return
+    }
+    a.tables[t].height = body.h
+    let at = std.num.min(a.tables[t].at, a.rows.len() - 1)
+    keep_in_view(mut a.tables[t].offset, at, a.rows.len(), body.h)
+    let offset = a.tables[t].offset
+    for i in offset..std.num.min(offset + body.h, a.rows.len()) {
+        let line = body.row(i - offset)
+        let p = pen(line)
+        if i == at {
+            g.paint(line, th.selected())
+            p.force = true
+            p.keep_bold = true
+            p.forced = th.selected()
+        }
+        a.draw_row(mut g, mut p, a.rows[i], cols, widths)
+        a.area(line, .Row(a.m.procs.list[a.rows[i].i].pid))
+    }
+    // Where this is in the list, when the list is longer than the screen.
+    if a.rows.len() > body.h && body.h > 2 {
+        let pos = offset * (body.h - 1) / (a.rows.len() - body.h)
+        g.set(r.right() - 1, body.y + std.num.min(pos, body.h - 1), 0x2590, th.faint())
+    }
+}
+
+/// A cell of the table: up to three pieces of text, drawn at either side of the column.
+struct CellText {
+    text: str = ""
+    style: Style = Style {}
+    unit: str = ""
+    unit_style: Style = Style {}
+    tail: str = ""
+    tail_style: Style = Style {}
+}
+
+priv fn App.draw_row(a: App, mut g: Grid, mut p: Pen, row: Row, cols: Vec<Col>, widths: Vec<u64>) needs { C } {
+    let t = a.theme
+    let q = a.m.procs.list.get_view(row.i)
+    let .Some(proc) = q else { return }
+    let tint = if a.tagged.contains(proc.pid) { t.warning() } else if proc.change == .New { t.good() } else { t.bad() }
+    if !p.force && (proc.change != .None || a.tagged.contains(proc.pid)) {
+        p.force = true
+        p.forced = tint
+    }
+    let x = p.x
+    for i in 0..cols.len() {
+        let c = cols[i]
+        if c is .Command {
+            a.draw_command(mut g, mut p, proc, row)
+            return
+        }
+        let w = widths[i]
+        let cell = a.cell(proc, c)
+        let cw = width(cell.text) + cell.unit.len() + cell.tail.len()
+        if cw > w {
+            cell = CellText { text: truncate("${cell.text}${cell.unit}${cell.tail}", w), style: t.text() }
+            cw = width(cell.text)
+        }
+        p.x = if c.right_aligned() { x + w - cw } else { x }
+        p.put(mut g, cell.text, cell.style)
+        if !cell.unit.is_empty() { p.put(mut g, cell.unit, cell.unit_style) }
+        if !cell.tail.is_empty() { p.put(mut g, cell.tail, cell.tail_style) }
+        x += w + 1
+        p.x = x
+    }
+}
+
+priv fn plain(move text: str, style: Style) -> CellText { CellText { text, style } }
+
+priv fn size_cell(t: Theme, known: bool, bytes: u64) -> CellText {
+    if !known { return plain("—", t.faint()) }
+    if bytes == 0 { return plain("0", t.faint()) }
+    let (n, unit) = size_parts(bytes)
+    CellText { text: n, style: t.text(), unit: unit_text(unit), unit_style: unit_style(t, unit) }
+}
+
+priv fn rate_cell(t: Theme, known: bool, bps: f64) -> CellText {
+    if known && bps < 1.0 { return plain("0", t.faint()) }
+    let c = size_cell(t, known, bps.to_u64())
+    if known {
+        c.tail = "/s"
+        c.tail_style = t.faint()
+    }
+    c
+}
+
+priv fn pct_cell(t: Theme, v: Option<f64>) -> CellText {
+    let .Some(x) = v else { return plain("—", t.faint()) }
+    plain(pct(x), if x < 0.05 { t.faint() } else { t.text() })
+}
+
+priv fn App.cell(a: App, p: Proc, c: Col) -> CellText needs { C } {
+    let t = a.theme
+    let user = p.kind != .Kernel
+    match c {
+        .Pid => plain("${p.pid}", t.text()),
+        .Ppid => plain("${p.ppid}", t.faint()),
+        .User => plain(p.user.clone(), if p.mine { t.text() } else { t.faint() }),
+        .State => plain(state_word(p.state), state_style(t, p.state)),
+        .Nice => plain("${p.nice}", if p.nice < 0 { t.bad() } else if p.nice > 0 { t.note() } else { t.faint() }),
+        .Priority => {
+            if p.priority <= -100 || (p.realtime && p.priority < 0) { return plain("RT", t.bad()) }
+            plain("${p.priority}", if p.priority != 20 { t.text() } else { t.faint() })
+        },
+        .Threads => plain("${p.threads}", if p.threads > 1 { t.text() } else { t.faint() }),
+        .Cpu => {
+            let v = a.cpu_pct(p)
+            let core = if a.cfg.normalize_cpu { 100.0 / a.cores().to_f64() } else { 100.0 }
+            // Keeping one whole core busy stands out, whichever scale it's shown on.
+            if v >= core * 0.9 && v > 1.0 { plain(pct(v), t.warning()) } else { pct_cell(t, .Some(v)) }
+        },
+        .MemPct => pct_cell(t, .Some(p.mem_pct)),
+        .Memory => size_cell(t, user, p.rss),
+        .Virtual => size_cell(t, user, p.virt),
+        .Shared => size_cell(t, user, p.shared),
+        .CpuTime => {
+            let secs = p.ticks.to_f64() / a.m.procs.tck
+            // Hours of CPU time are worth noticing.
+            plain(cpu_time(secs), if secs >= 3600.0 { t.note() } else if secs < 1.0 { t.faint() } else { t.text() })
+        },
+        .Started => plain(start_time(a.started(p), wall()), t.faint()),
+        .Core => plain("${p.last_cpu}", t.faint()),
+        .IoRead => rate_cell(t, p.has_io, p.io_read),
+        .IoWrite => rate_cell(t, p.has_io, p.io_write),
+        .IoRate => rate_cell(t, p.has_io, p.io_read + p.io_write),
+        .IoReadTotal => size_cell(t, p.has_io, p.read_total),
+        .IoWriteTotal => size_cell(t, p.has_io, p.write_total),
+        .IoWait => pct_cell(t, p.io_wait),
+        .IoPriority => {
+            let .Some(io) = p.ioprio else { return plain("—", t.faint()) }
+            plain(io.label(), if io.class == .Auto { t.faint() } else { t.text() })
+        },
+        .Gpu => pct_cell(t, p.gpu_pct),
+        .GpuMem => size_cell(t, p.gpu_pct is .Some(_), p.gpu_mem),
+        .Command => CellText {},
+    }
+}
+
+pub fn state_style(t: Theme, state: u8) -> Style {
+    match state {
+        'R' => t.good(),
+        'D' => t.warning(),
+        'Z' => t.bad(),
+        'T' => t.warning(),
+        't' => t.warning(),
+        _ => t.faint(),
+    }
+}
+
+/// When the process started, in seconds since 1970.
+pub fn App.started(a: App, p: Proc) -> i64 { a.m.boot_time + (p.start.to_f64() / a.m.procs.tck).to_i64() }
+
+priv fn App.draw_command(a: App, mut g: Grid, mut p: Pen, proc: Proc, row: Row) {
+    let t = a.theme
+    if !row.prefix.is_empty() { p.put(mut g, row.prefix, t.faint()) }
+    if row.collapsed { p.put(mut g, "▸ ", t.accented()) }
+    if proc.kind == .Kernel {
+        p.put(mut g, "[${proc.comm}]", t.faint())
+        return
+    }
+    if proc.kind == .Thread {
+        p.put(mut g, proc.comm, t.note().with(ITALIC))
+        return
+    }
+    if a.cfg.full_path && !proc.argv0.is_empty() {
+        let (from, _) = proc.name_range()
+        if from > 0 { p.put(mut g, proc.argv0[..from], t.faint()) }
+    }
+    // Red when the program was replaced on disk while it runs, as an upgrade does: it needs a restart.
+    let style = if proc.exe_deleted { t.bad() } else if proc.mine && a.cfg.highlight_mine { t.note() } else if proc.state == 'Z' { t.faint() } else { t.text() }
+    p.put(mut g, proc.name(), style)
+    if proc.exe_deleted { p.put(mut g, " (updated, restart)", t.bad()) }
+    if proc.state == 'Z' { p.put(mut g, " <defunct>", t.faint()) }
+    let rest = proc.rest()
+    if !rest.is_empty() { p.put(mut g, rest, t.text()) }
+}
+
+test "narrow tables keep the command" {
+    let v = fitting([.CpuTime, .Pid, .State, .Nice, .Priority, .Memory, .User, .Cpu, .MemPct, .Command], 50)
+    assert v == [Col.CpuTime, Col.Pid, Col.State, Col.Command]
+}

@@ -1,0 +1,151 @@
+/// Colours for each role. They come from the terminal's own palette unless the config says otherwise.
+namespace nattop
+
+@derive(Copy)
+pub struct Theme {
+    pub mono: bool = false
+    pub accent: u32 = GREEN
+    pub fg: u32 = RESET
+    pub dim: u32 = GRAY
+    pub border: u32 = DARK_GRAY
+    pub selection: u32 = CYAN
+    pub ok: u32 = GREEN
+    pub warn: u32 = YELLOW
+    pub error: u32 = RED
+    pub info: u32 = CYAN
+}
+
+const COLOR_NAMES: [str; 16] = [
+    "black", "red", "green", "yellow", "blue", "magenta", "cyan", "gray", "darkgray", "lightred", "lightgreen",
+    "lightyellow", "lightblue", "lightmagenta", "lightcyan", "white",
+]
+
+/// A colour's name, index or "#rrggbb".
+pub fn parse_color(text: str) -> Option<u32> {
+    let s = std.text.ascii_lower_str(text).replace(" ", "").replace("-", "").replace("_", "").replace("bright", "light").replace("grey", "gray")
+    if s == "reset" { return .Some(RESET) }
+    if s == "lightblack" { return .Some(DARK_GRAY) }
+    if s == "lightwhite" { return .Some(NAMED + 15) }
+    if s == "lightgray" || s == "silver" { return .Some(GRAY) }
+    for i in 0..COLOR_NAMES.len() {
+        if s == COLOR_NAMES[i] { return .Some(NAMED + i.to_u32()) }
+    }
+    if s.len() == 7 && s.starts_with("#") {
+        let n = std.num.parse_u64_radix(s[1..].clone(), 16) catch { _ => return .None }
+        return .Some(RGB + n.to_u32())
+    }
+    let n = std.num.parse_u64(s) catch { _ => return .None }
+    if n > 255 { .None } else { .Some(INDEXED + n.to_u32()) }
+}
+
+pub fn Theme.style(t: Theme, color: u32) -> Style { if t.mono { Style {} } else { fg(color) } }
+priv fn loud(t: Theme, color: u32) -> Style { if t.mono { Style { attr: BOLD } } else { fg(color) } }
+
+pub fn Theme.text(t: Theme) -> Style { t.style(t.fg) }
+pub fn Theme.faint(t: Theme) -> Style { if t.mono { Style { attr: FAINT } } else { fg(t.dim) } }
+pub fn Theme.accented(t: Theme) -> Style { loud(t, t.accent) }
+pub fn Theme.good(t: Theme) -> Style { t.style(t.ok) }
+pub fn Theme.warning(t: Theme) -> Style { loud(t, t.warn) }
+pub fn Theme.bad(t: Theme) -> Style { loud(t, t.error) }
+pub fn Theme.note(t: Theme) -> Style { t.style(t.info) }
+pub fn Theme.edge(t: Theme) -> Style { if t.mono { Style { attr: FAINT } } else { fg(t.border) } }
+pub fn Theme.key(t: Theme) -> Style { t.accented().with(BOLD) }
+
+/// The chosen row of a popup's list.
+pub fn Theme.picked(t: Theme) -> Style {
+    if t.mono { Style { attr: REVERSE } } else { Style { bg: t.selection, attr: BOLD } }
+}
+
+/// Text on the selection background that stays readable.
+pub fn Theme.on_selection(t: Theme) -> u32 {
+    let c = t.selection
+    if c >= RGB {
+        let luma = ((c >> 16) & 255) * 299 + ((c >> 8) & 255) * 587 + (c & 255) * 114
+        return if luma / 1000 < 128 { RESET } else { BLACK }
+    }
+    if c == RESET || c == BLACK || c == DARK_GRAY || (c >= INDEXED && c <= INDEXED + 8) { RESET } else { BLACK }
+}
+
+/// The selected row of a table, and the header of the column it's sorted by.
+pub fn Theme.selected(t: Theme) -> Style {
+    if t.mono { Style { attr: REVERSE } } else { Style { fg: t.on_selection(), bg: t.selection } }
+}
+
+pub fn Theme.header(t: Theme) -> Style {
+    if t.mono { Style { attr: REVERSE } } else { Style { fg: BLACK, bg: t.accent } }
+}
+
+pub fn Theme.sorted_header(t: Theme) -> Style {
+    if t.mono { Style { attr: REVERSE | BOLD } } else { t.selected() }
+}
+
+/// A usage level: calm, busy, critical.
+pub fn Theme.level(t: Theme, pct: f64) -> Style {
+    if pct >= 85.0 { t.bad() } else if pct >= 60.0 { t.warning() } else { t.good() }
+}
+
+/// A size whose unit is coloured by its scale.
+pub fn Pen.size(mut p: Pen, mut g: Grid, t: Theme, bytes: u64) {
+    let (n, unit) = size_parts(bytes)
+    p.put(mut g, n, t.text())
+    p.put(mut g, unit_text(unit), unit_style(t, unit))
+}
+
+pub fn unit_text(unit: u8) -> str {
+    let s = ""
+    let _ = std.text.push_scalar(mut s, unit.to_u32())
+    s
+}
+
+pub fn unit_style(t: Theme, unit: u8) -> Style {
+    match unit {
+        'B' => t.faint(),
+        'K' => t.faint(),
+        'M' => t.note(),
+        'G' => t.warning(),
+        _ => t.bad(),
+    }
+}
+
+pub fn push_size_spans(mut l: Vec<Span>, t: Theme, bytes: u64) {
+    let (n, unit) = size_parts(bytes)
+    l.push(span(n, t.text()))
+    l.push(span(unit_text(unit), unit_style(t, unit)))
+}
+
+const EIGHTHS: [str; 8] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"]
+
+/// A bar in eighths of a cell, and how many whole cells are left after it.
+pub fn bar(pct: f64, cells: u64) -> (str, u64) {
+    let n = (std.f64.clamp(pct, 0.0, 100.0) / 100.0 * (cells * 8).to_f64()).round().to_u64()
+    let full = n / 8
+    let s = std.text.repeat("█", full)
+    if full >= cells || n % 8 == 0 { return (s, cells - std.num.min(full, cells)) }
+    s.push(EIGHTHS[n % 8])
+    (s, cells - full - 1)
+}
+
+/// `label ████▌···· 42%`
+pub fn meter(t: Theme, label: str, label_w: u64, pct: f64, cells: u64, move text: str) -> Vec<Span> {
+    let (full, empty) = bar(pct, cells)
+    let head = pad_end(label, label_w)
+    head.push(" ")
+    let tail = " "
+    tail.push(text)
+    [span(head, t.faint()), span(full, t.level(pct)), span(std.text.repeat("·", empty), t.faint()), span(tail, t.text())]
+}
+
+test "colours" {
+    assert parse_color("blue") == .Some(BLUE)
+    assert parse_color("DarkGray") == .Some(DARK_GRAY)
+    assert parse_color("12") == .Some(INDEXED + 12)
+    assert parse_color("#7aa2f7") == .Some(RGB + 0x7aa2f7)
+    assert parse_color("mauve") is .None
+}
+
+test "bars" {
+    assert bar(50.0, 4) == ("██", 2)
+    assert bar(100.0, 3) == ("███", 0)
+    assert bar(0.0, 3) == ("", 3)
+    assert bar(30.0, 4) == ("█▎", 2)
+}

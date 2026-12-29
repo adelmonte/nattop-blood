@@ -1,0 +1,154 @@
+/// Acting on processes: signals, nice values and I/O priority.
+namespace nattop
+
+/// What a signal does to a program that has no handler for it.
+@derive(Copy, Eq)
+pub enum Effect { Quit, Core, Pause, Resume, Nothing }
+
+pub fn Effect.word(e: Effect) -> str {
+    match e {
+        .Quit => "quits",
+        .Core => "core dump",
+        .Pause => "pauses",
+        .Resume => "resumes",
+        .Nothing => "no effect",
+    }
+}
+
+/// The row that sends TERM, and KILL if the process is still there after a while.
+pub const ESCALATE: i32 = -1
+pub const ESCALATE_SECS: u64 = 5
+pub const SIGTERM: i32 = 15
+pub const SIGKILL: i32 = 9
+
+/// Every standard signal by number, with TERM → KILL next to TERM.
+pub const SIGNALS: [(i32, str, str, Effect); 32] = [
+    (1, "HUP", "Hang up; daemons reload config", .Quit),
+    (2, "INT", "Interrupt, like Ctrl-C", .Quit),
+    (3, "QUIT", "Quit with a core dump", .Core),
+    (4, "ILL", "Illegal instruction", .Core),
+    (5, "TRAP", "Debugger breakpoint", .Core),
+    (6, "ABRT", "Abort, like abort()", .Core),
+    (7, "BUS", "Bus error (bad memory access)", .Core),
+    (8, "FPE", "Arithmetic error (divide by 0)", .Core),
+    (9, "KILL", "Force quit; no cleanup", .Quit),
+    (10, "USR1", "User signal 1 (program-defined)", .Quit),
+    (11, "SEGV", "Segfault (invalid memory)", .Core),
+    (12, "USR2", "User signal 2 (program-defined)", .Quit),
+    (13, "PIPE", "Wrote to a pipe nobody reads", .Quit),
+    (14, "ALRM", "Timer expired", .Quit),
+    (15, "TERM", "Ask it to quit cleanly", .Quit),
+    (ESCALATE, "TERM → KILL", "Quit cleanly, force after 5 s", .Quit),
+    (16, "STKFLT", "Coprocessor stack fault", .Quit),
+    (17, "CHLD", "A child stopped or exited", .Nothing),
+    (18, "CONT", "Resume if paused", .Resume),
+    (19, "STOP", "Pause (can't be refused)", .Pause),
+    (20, "TSTP", "Pause politely, like Ctrl-Z", .Pause),
+    (21, "TTIN", "Background terminal read", .Pause),
+    (22, "TTOU", "Background terminal write", .Pause),
+    (23, "URG", "Urgent socket data", .Nothing),
+    (24, "XCPU", "CPU time limit exceeded", .Core),
+    (25, "XFSZ", "File size limit exceeded", .Core),
+    (26, "VTALRM", "Virtual timer expired", .Quit),
+    (27, "PROF", "Profiling timer expired", .Quit),
+    (28, "WINCH", "Terminal resized; TUIs redraw", .Nothing),
+    (29, "IO", "I/O ready on a watched file", .Quit),
+    (30, "PWR", "Power failure", .Quit),
+    (31, "SYS", "Bad system call", .Core),
+]
+
+pub fn signal_name(num: i32) -> str {
+    for s in SIGNALS {
+        if s.0 == num { return s.1.clone() }
+    }
+    "?"
+}
+
+pub enum Reaction { Handles, Ignores, Blocks, Default }
+
+/// Which signals a process handles, ignores and blocks.
+@derive(Copy)
+pub struct Masks {
+    pub known: bool = false
+    caught: u64 = 0
+    ignored: u64 = 0
+    blocked: u64 = 0
+}
+
+pub fn parse_masks(b: [u8]) -> Masks {
+    let m = Masks { known: true }
+    let at: u64 = 0
+    while at < b.len() {
+        let line = next_line(b, mut at)
+        if !line.starts_with(b"Sig") || line.len() < 8 { continue }
+        let v = std.num.parse_u64_radix(lossy(std.bytes.trim_ascii(line[7..])), 16) ?? 0
+        if line.starts_with(b"SigCgt:") { m.caught = v }
+        if line.starts_with(b"SigIgn:") { m.ignored = v }
+        if line.starts_with(b"SigBlk:") { m.blocked = v }
+    }
+    m
+}
+
+pub fn read_masks(pid: i32, mut buf: Scratch) -> Masks needs { C } {
+    if buf.load("/proc/$pid/status") { parse_masks(buf.bytes()) } else { Masks {} }
+}
+
+pub fn Masks.reaction(m: Masks, num: i32) -> Reaction {
+    let n = if num == ESCALATE { SIGTERM } else { num }
+    if n == SIGKILL || n == 19 || n <= 0 { return .Default }
+    let bit = (m.ignored >> (n - 1).to_u64()) & 1
+    if bit != 0 { return .Ignores }
+    if (m.caught >> (n - 1).to_u64()) & 1 != 0 { return .Handles }
+    if (m.blocked >> (n - 1).to_u64()) & 1 != 0 { return .Blocks }
+    .Default
+}
+
+/// Why something couldn't be done to a process.
+pub struct Refused { pub message: str }
+
+priv fn refused(code: i32) -> Refused {
+    Refused {
+        message: match code {
+            1 => "permission denied (try running as root)",
+            13 => "permission denied (try running as root)",
+            3 => "process no longer exists",
+            _ => os_error(code),
+        },
+    }
+}
+
+pub fn send_signal(pid: i32, sig: i32) needs { C } fails { Refused } {
+    let _ = C.kill(pid, sig) catch { std.os.Errno { code } => fail refused(code) }
+}
+
+pub fn set_nice(pid: i32, nice: i64) needs { C } fails { Refused } {
+    let _ = C.setpriority(0, pid.to_u32(), std.num.clamp(nice, -20, 19).to_i32()) catch { std.os.Errno { code } => fail refused(code) }
+}
+
+pub fn set_ioprio(pid: i32, class: IoClass, level: u64) needs { C } fails { Refused } {
+    let c: i64 = match class {
+        .Auto => 0,
+        .Realtime => 1,
+        .BestEffort => 2,
+        .Idle => 3,
+    }
+    let value = (c << 13) | std.num.min(level, 7).to_i64()
+    let _ = C.ioprio_set(251, 1, pid.to_i64(), value) catch { std.os.Errno { code } => fail refused(code) }
+}
+
+test "how a process reacts to signals" {
+    let m = parse_masks(b"Name:\tx\nSigBlk:\t0000000000000000\nSigIgn:\t0000000000001000\nSigCgt:\t0000000000004003\n")
+    assert m.reaction(1) is .Handles && m.reaction(2) is .Handles && m.reaction(13) is .Ignores
+    assert m.reaction(15) is .Handles && m.reaction(ESCALATE) is .Handles
+    assert m.reaction(9) is .Default && m.reaction(10) is .Default
+}
+
+test "every standard signal is listed once" {
+    for n in 1..32 {
+        let count: u64 = 0
+        for s in SIGNALS {
+            if s.0.to_i64() == n.to_i64() { count += 1 }
+        }
+        assert count == 1
+    }
+}

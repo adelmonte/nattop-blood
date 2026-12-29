@@ -1,0 +1,156 @@
+/// Everything that is measured, brought up to date in place.
+namespace nattop
+
+pub struct Machine {
+    pub cpu: Cpu
+    pub mem: Mem = Mem {}
+    pub procs: Procs
+    pub load: [f64; 3] = [0.0; 3]
+    pub uptime: f64 = 0.0
+    /// When the machine was booted, in seconds since 1970.
+    pub boot_time: i64 = 0
+    pub disks: Disks
+    pub mounts: Vec<Mount>
+    pub net: Net
+    pub sockets: Sockets
+    pub gpu: Gpu
+    pub sensors: Sensors
+    pub hostname: str = ""
+    pub kernel: str = ""
+    buf: Scratch
+    other: Scratch
+    dir: Vec<u8>
+    mem_fd: i32 = -1
+    load_fd: i32 = -1
+    tick: u64 = 0
+    mounts_at: u64 = 0
+}
+
+pub fn Machine.new() -> Machine needs { C } {
+    let buf = Scratch.new()
+    let m = Machine {
+        cpu: Cpu.new(mut buf),
+        procs: Procs.new(mut buf),
+        disks: Disks.empty(),
+        mounts: [],
+        net: Net.empty(),
+        sockets: Sockets.empty(),
+        gpu: Gpu.detect(mut buf),
+        sensors: Sensors.new(mut buf),
+        mem_fd: open_read("/proc/meminfo"),
+        load_fd: open_read("/proc/loadavg"),
+        buf,
+        other: Scratch.new(),
+        dir: std.Vec.zeroed_u8(32768),
+    }
+    if m.buf.load("/proc/stat") {
+        let b = m.buf.bytes()
+        let at = std.bytes.find(b, 0, b.len(), b"\nbtime ")
+        if at < b.len() { m.boot_time = leading_number(b[at + 7..]).to_i64() }
+    }
+    let u: [u8; 390] = [0; 390]
+    let _ = try C.uname(mut u)
+    m.hostname = lossy(u[65..std.bytes.find_byte(u, 65, 130, 0)])
+    m.kernel = lossy(u[130..std.bytes.find_byte(u, 130, 195, 0)])
+    m
+}
+
+pub fn Machine.sample(mut m: Machine, w: Wants) needs { C } {
+    m.cpu.sample(mut m.buf)
+    if m.buf.reload(m.mem_fd) { m.mem = parse_mem(m.buf.bytes()) }
+    m.procs.sample(w, m.mem.total, mut m.buf)
+    if w.gpu { m.gpu.find_name(mut m.buf) }
+    m.gpu.sample(mut m.procs, w.gpu, mut m.buf, mut m.dir)
+    m.disks.sample(mut m.buf, mut m.other)
+    m.net.sample(w.net, mut m.buf, mut m.other)
+    if w.sockets { m.sockets.sample(m.procs, mut m.buf, mut m.dir) } else { m.sockets.ready = false }
+    m.sensors.sample(w.system, mut m.buf)
+    if m.buf.reload(m.load_fd) {
+        let at: u64 = 0
+        for i in 0..3 { m.load[i] = next_decimal(m.buf.bytes(), mut at) }
+    }
+    m.uptime = uptime()
+    // How full a disk is changes slowly, and only the Disk tab shows it.
+    if w.io && (m.mounts.is_empty() || m.tick >= m.mounts_at + 5) {
+        m.mounts = read_mounts(mut m.buf)
+        m.mounts_at = m.tick
+    }
+    m.tick += 1
+}
+
+/// Enough for a graph across a very wide terminal.
+const HISTORY: u64 = 600
+
+pub struct Series {
+    values: Vec<f64>
+    start: u64 = 0
+}
+
+pub fn Series.new() -> Series { Series { values: [] } }
+
+pub fn Series.add(mut s: Series, v: f64) {
+    if s.values.len() < HISTORY {
+        s.values.push(v)
+    } else {
+        s.values[s.start] = v
+        s.start = (s.start + 1) % HISTORY
+    }
+}
+
+/// The newest `n` values, the oldest first, as shares of `max`.
+pub fn Series.scaled(s: Series, n: u64, max: f64) -> Vec<f64> {
+    let len = s.values.len()
+    let out: Vec<f64> = []
+    for i in less(len, n)..len { out.push(if max > 0.0 { s.values[(s.start + i) % len] / max } else { 0.0 }) }
+    out
+}
+
+pub fn Series.max(s: Series, n: u64) -> f64 {
+    let top = 0.0
+    for v in s.scaled(n, 1.0) { top = std.num.max(top, v) }
+    top
+}
+
+/// Recent values for the graphs.
+pub struct History {
+    pub cpu: Series
+    pub mem: Series
+    pub swap: Series
+    pub rx: Series
+    pub tx: Series
+    pub read: Series
+    pub write: Series
+    pub gpu: Series
+}
+
+pub fn History.new() -> History {
+    History {
+        cpu: Series.new(),
+        mem: Series.new(),
+        swap: Series.new(),
+        rx: Series.new(),
+        tx: Series.new(),
+        read: Series.new(),
+        write: Series.new(),
+        gpu: Series.new(),
+    }
+}
+
+pub fn History.add(mut h: History, m: Machine) {
+    h.cpu.add(m.cpu.total)
+    h.mem.add(m.mem.used_pct())
+    h.swap.add(m.mem.swap_pct())
+    h.rx.add(m.net.rx())
+    h.tx.add(m.net.tx())
+    h.read.add(m.disks.read_bps())
+    h.write.add(m.disks.write_bps())
+    if m.gpu.found { h.gpu.add(m.gpu.busy) }
+}
+
+test "history keeps the newest values" {
+    let s = Series.new()
+    for i in 0..605 { s.add(i.to_f64()) }
+    assert s.scaled(2, 1.0) == [603.0, 604.0]
+    assert s.scaled(1000, 1.0).len() == 600
+    assert s.max(3) == 604.0
+}

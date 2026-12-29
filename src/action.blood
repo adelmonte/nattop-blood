@@ -1,0 +1,229 @@
+/// Everything a key can do. Names are the ones used under `[keys]` in the config; descriptions feed
+/// the help, the footer and the command palette.
+namespace nattop
+
+@derive(Copy, Eq)
+pub enum Action {
+    Quit
+    Help
+    Palette
+    NextTab
+    PrevTab
+    TabProcesses
+    TabDisk
+    TabNetwork
+    TabGpu
+    TabSystem
+    Up
+    Down
+    Top
+    Bottom
+    PageUp
+    PageDown
+    Graphs
+    Pause
+    Faster
+    Slower
+    Search
+    Filter
+    NextMatch
+    PrevMatch
+    Sort
+    SortNext
+    SortPrev
+    Reverse
+    Tree
+    Collapse
+    Expand
+    ToggleAll
+    Columns
+    UserFilter
+    ActiveOnly
+    KernelThreads
+    Threads
+    FullPath
+    Details
+    Menu
+    Tag
+    TagChildren
+    UntagAll
+    Signal
+    Kill
+    NiceUp
+    NiceDown
+    IoPriority
+    Yank
+}
+
+pub const ACTIONS: [(Action, str, str, str); 49] = [
+    (.Quit, "quit", "Quit", "q ctrl-c"),
+    (.Help, "help", "Keys, columns & help", "? f1"),
+    (.Palette, "palette", "Command palette", ": ctrl-p"),
+    (.NextTab, "next_tab", "Next tab", "tab L"),
+    (.PrevTab, "prev_tab", "Previous tab", "shift-tab H"),
+    (.TabProcesses, "tab_processes", "Go to Processes", "1"),
+    (.TabDisk, "tab_disk", "Go to Disk", "2"),
+    (.TabNetwork, "tab_network", "Go to Network", "3"),
+    (.TabGpu, "tab_gpu", "Go to GPU", "4"),
+    (.TabSystem, "tab_system", "Go to System", "5"),
+    (.Up, "up", "Move up", "k up"),
+    (.Down, "down", "Move down", "j down"),
+    (.Top, "top", "Jump to top", "g home"),
+    (.Bottom, "bottom", "Jump to bottom", "G end"),
+    (.PageUp, "page_up", "Page up", "pgup ctrl-u"),
+    (.PageDown, "page_down", "Page down", "pgdn ctrl-d"),
+    (.Graphs, "graphs", "Graphs: full / compact / off", "v"),
+    (.Pause, "pause", "Pause / resume updates", "z"),
+    (.Faster, "faster", "Refresh faster", "]"),
+    (.Slower, "slower", "Refresh slower", "["),
+    (.Search, "search", "Search (jump to match)", "/"),
+    (.Filter, "filter", "Filter (hide non-matching)", "\\"),
+    (.NextMatch, "next_match", "Next search match", "n"),
+    (.PrevMatch, "prev_match", "Previous search match", "N"),
+    (.Sort, "sort", "Sort by…", "s"),
+    (.SortNext, "sort_next", "Sort by next column", ">"),
+    (.SortPrev, "sort_prev", "Sort by previous column", "<"),
+    (.Reverse, "reverse", "Reverse sort order", "r"),
+    (.Tree, "tree", "Tree view on/off", "t"),
+    (.Collapse, "collapse", "Collapse branch (tree)", "h left"),
+    (.Expand, "expand", "Expand branch (tree)", "l right"),
+    (.ToggleAll, "toggle_all", "Collapse / expand all (tree)", "*"),
+    (.Columns, "columns", "Choose columns…", "C"),
+    (.UserFilter, "user_filter", "Show one user's processes…", "u"),
+    (.ActiveOnly, "active_only", "Only active processes on/off", "a"),
+    (.KernelThreads, "kernel_threads", "Show kernel threads on/off", "K"),
+    (.Threads, "threads", "Show threads on/off", "T"),
+    (.FullPath, "full_path", "Show program paths on/off", "p"),
+    (.Details, "details", "Details", "enter i"),
+    (.Menu, "menu", "Actions for selection", "m ."),
+    (.Tag, "tag", "Tag / untag", "space"),
+    (.TagChildren, "tag_children", "Tag with children", "c"),
+    (.UntagAll, "untag_all", "Untag all", "U"),
+    (.Signal, "signal", "Send signal…", "x delete"),
+    (.Kill, "kill", "Force quit (KILL)", "X"),
+    (.NiceUp, "nice_up", "Nice +1 (lower priority)", "+ ="),
+    (.NiceDown, "nice_down", "Nice −1 (higher priority)", "-"),
+    (.IoPriority, "io_priority", "Set I/O priority…", "I"),
+    (.Yank, "yank", "Copy command line", "y"),
+]
+
+pub enum Context { Processes, Network, System }
+
+// Indexing a constant table copies all of it, so this goes through it once.
+priv fn row_of(a: Action) -> u64 {
+    let i: u64 = 0
+    for x in ACTIONS {
+        if x.0 == a { return i }
+        i += 1
+    }
+    0
+}
+
+pub fn Action.name(a: Action) -> str { ACTIONS[row_of(a)].1 }
+pub fn Action.about(a: Action) -> str { ACTIONS[row_of(a)].2 }
+
+pub fn Action.available(a: Action, c: Context) -> bool {
+    match a.section() {
+        "Finding" => !(c is .System),
+        "General" => true,
+        _ => c is .Processes || (c is .Network && a is .SortNext | .SortPrev | .Reverse | .Details),
+    }
+}
+
+pub fn Action.section(a: Action) -> str {
+    match a {
+        .Search | .Filter | .NextMatch | .PrevMatch => "Finding",
+        .Sort | .SortNext | .SortPrev | .Reverse | .Tree | .Collapse | .Expand | .ToggleAll | .Columns | .UserFilter
+            | .ActiveOnly | .KernelThreads | .Threads | .FullPath => "View",
+        .Details | .Menu | .Tag | .TagChildren | .UntagAll | .Signal | .Kill | .NiceUp | .NiceDown | .IoPriority | .Yank => "Process",
+        _ => "General",
+    }
+}
+
+/// What the footer shows, in this order.
+pub fn footer(c: Context) -> Vec<Action> {
+    match c {
+        .Processes => [.Search, .Filter, .Sort, .Tree, .Signal, .NiceDown, .NiceUp, .Details, .Menu, .Columns, .Help],
+        .Network => [.Search, .Filter, .SortNext, .Reverse, .Details, .Help],
+        .System => [.Graphs, .Pause, .Help],
+    }
+}
+
+/// The keys of every action, in the order of `ACTIONS`.
+pub struct Keymap {
+    keys: Vec<Vec<Key>>
+}
+
+/// The default keys with `overrides` (action name and keys) on top. An override replaces all keys of
+/// its action, and an empty one unbinds it. Bad entries are told about in `warnings`.
+pub fn Keymap.build(overrides: Vec<(str, Vec<str>)>, mut warnings: Vec<str>) -> Keymap {
+    let all: Vec<Vec<Key>> = []
+    for a in ACTIONS {
+        let keys: Vec<Key> = []
+        for name in a.3.split(" ") {
+            if parse_key(name) is .Some(k) { keys.push(k) }
+        }
+        all.push(move keys)
+    }
+    for o in overrides {
+        let at = ACTIONS.len()
+        for i in 0..ACTIONS.len() {
+            if ACTIONS[i].1 == o.0 { at = i }
+        }
+        if at == ACTIONS.len() {
+            warnings.push("[keys] unknown action '${o.0}'")
+            continue
+        }
+        let keys: Vec<Key> = []
+        for name in o.1 {
+            if parse_key(name) is .Some(k) { keys.push(k) } else { warnings.push("[keys] ${o.0}: unrecognised key '$name'") }
+        }
+        all[at] = move keys
+    }
+    Keymap { keys: all }
+}
+
+/// The first action on this key that means something in this context.
+pub fn Keymap.action(m: Keymap, k: Key, c: Context) -> Option<Action> {
+    for i in 0..ACTIONS.len() {
+        if m.keys[i].contains(k) && ACTIONS[i].0.available(c) { return .Some(ACTIONS[i].0) }
+    }
+    .None
+}
+
+pub fn Keymap.has(m: Keymap, a: Action, k: Key) -> bool { m.keys[row_of(a)].contains(k) }
+
+/// The first key of an action, or nothing.
+pub fn Keymap.hint(m: Keymap, a: Action) -> str {
+    let keys = row_of(a)
+    if m.keys[keys].is_empty() { "" } else { m.keys[keys][0].label() }
+}
+
+pub fn Keymap.labels(m: Keymap, a: Action) -> str {
+    let out = ""
+    for k in m.keys[row_of(a)] {
+        if !out.is_empty() { out.push(" ") }
+        out.push(k.label())
+    }
+    if out.is_empty() { "—" } else { out }
+}
+
+test "default keys" {
+    let w: Vec<str> = []
+    let m = Keymap.build([], mut w)
+    assert w.is_empty()
+    for a in ACTIONS { assert !m.hint(a.0).is_empty() }
+    assert m.action(Key { code: 'c', mods: CTRL }, .System) == .Some(.Quit)
+    assert m.action(Key { code: 's' }, .System) is .None
+    assert m.action(Key { code: '>' }, .Network) == .Some(.SortNext)
+    assert m.labels(.Filter) == "\\"
+}
+
+test "keys from the config replace the defaults" {
+    let w: Vec<str> = []
+    let m = Keymap.build([("up", ["w", "bogus-key"]), ("nope", ["x"]), ("tree", [])], mut w)
+    assert w.len() == 2
+    assert m.action(Key { code: 'k' }, .Processes) is .None
+    assert m.action(Key { code: 'w' }, .Processes) == .Some(.Up)
+    assert m.hint(.Tree) == ""
+}

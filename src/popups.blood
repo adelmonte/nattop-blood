@@ -1,0 +1,496 @@
+/// The windows on top: help, palette, menus, lists, questions and the details of a process.
+namespace nattop
+
+/// Clears a place for a popup, draws its frame, and returns what's inside. Clicks only reach what's
+/// drawn after this.
+priv fn App.window(mut a: App, mut g: Grid, r: Rect, title: str) -> Rect {
+    a.mouse.clear()
+    let s = a.theme.accented()
+    g.clear(r)
+    g.frame(r, s)
+    if r.w > 2 { let _ = g.text(r.x + 1, r.y, r.right() - 1, " $title ", s.with(BOLD)) }
+    r.inner()
+}
+
+pub fn App.draw_popup(mut a: App, mut g: Grid, area: Rect) needs { C } {
+    match a.popup.kind {
+        .Nothing => {},
+        .Help => a.draw_help(mut g, area),
+        .Palette => a.draw_palette(mut g, area),
+        .Menu => a.draw_menu(mut g, area),
+        .Confirm => a.draw_confirm(mut g, area),
+        .Signal => a.draw_signals(mut g, area),
+        .Sort => {
+            let sort: Option<Col> = .None
+            if a.tab.table() is .Some(t) { sort = .Some(a.tables[t].sort) }
+            let rows: Vec<(str, str)> = []
+            for c in a.popup.cols { rows.push(("${if sort == .Some(c.0) { "● " } else { "  " }}${c.0.title()}", c.0.about())) }
+            a.draw_list(mut g, area, "Sort by", rows, "")
+        },
+        .Columns => a.draw_columns(mut g, area),
+        .IoPrio => {
+            let rows: Vec<(str, str)> = []
+            for c in IO_CHOICES { rows.push((c.0.clone(), c.1.clone())) }
+            a.draw_list(mut g, area, "I/O priority", rows, "How the disk scheduler ranks this process's reads and writes")
+        },
+        .User => {
+            let rows: Vec<(str, str)> = []
+            for u in a.popup.users {
+                let n: u64 = 0
+                for p in a.m.procs.list {
+                    if u.0 is .None || u.0 == .Some(p.uid) { n += 1 }
+                }
+                rows.push((u.1.clone(), "$n processes"))
+            }
+            a.draw_list(mut g, area, "Show processes of", rows, "")
+        },
+        .Details => a.draw_details(mut g, area),
+    }
+}
+
+/// The first row to show of a list, so that the selected one is in view.
+priv fn list_start(sel: u64, rows: u64) -> u64 { less(sel, less(rows, 1)) }
+
+/// Paints a row of a list, and returns the style of its text.
+priv fn App.list_row(mut a: App, mut g: Grid, r: Rect, i: u64) -> Style {
+    let s = if i == a.popup.sel { a.theme.picked() } else { a.theme.text() }
+    g.paint(r, s)
+    a.area(r, .ListRow(i))
+    s
+}
+
+/// Rows of a name and what it means.
+priv fn App.draw_list(mut a: App, mut g: Grid, area: Rect, title: str, rows: Vec<(str, str)>, intro: str) {
+    let t = a.theme
+    let lw: u64 = 0
+    let dw: u64 = 0
+    for r in rows {
+        lw = std.num.max(lw, width(r.0))
+        dw = std.num.max(dw, width(r.1))
+    }
+    let w = std.num.max(std.num.max(lw + dw + 7, width(title) + 6), if intro.is_empty() { 0 } else { width(intro) + 4 })
+    let extra: u64 = if intro.is_empty() { 0 } else { 2 }
+    let r = centered(area, std.num.min(std.num.min(w, less(area.w, 4)), 110), std.num.min(rows.len() + 2 + extra, less(area.h, 2)))
+    let inner = a.window(mut g, r, title)
+    if !intro.is_empty() { let _ = g.text(inner.x + 1, inner.y, inner.right(), truncate(intro, less(inner.w, 1)), t.faint()) }
+    let list = inner.below(extra)
+    let start = list_start(a.popup.sel, list.h)
+    for i in start..std.num.min(start + list.h, rows.len()) {
+        let line = list.row(i - start)
+        let s = a.list_row(mut g, line, i)
+        let p = pen(line)
+        p.put(mut g, " ${pad_end(rows[i].0, lw)}  ", s)
+        p.put(mut g, rows[i].1, s.patch(t.faint()))
+    }
+}
+
+priv fn App.draw_columns(mut a: App, mut g: Grid, area: Rect) {
+    let t = a.theme
+    let n = a.popup.cols.len()
+    let inner = a.window(mut g, centered(area, std.num.min(96, less(area.w, 4)), std.num.min(n + 4, less(area.h, 2))), "Columns")
+    let _ = g.text(inner.x, inner.y, inner.right(), " Space show/hide · J/K move · Enter save · Esc cancel", t.faint())
+    let list = inner.below(2)
+    let start = list_start(a.popup.sel, list.h)
+    for i in start..std.num.min(start + list.h, n) {
+        let line = list.row(i - start)
+        let s = a.list_row(mut g, line, i)
+        let c = a.popup.cols[i]
+        let p = pen(line)
+        p.put(mut g, " ", s)
+        p.put(mut g, if c.1 { "[x]" } else { "[ ]" }, if c.1 { t.accented() } else { t.faint() })
+        p.put(mut g, " ${pad_end(c.0.title(), 10)} ", s)
+        p.put(mut g, c.0.about(), s.patch(t.faint()))
+    }
+}
+
+priv fn App.draw_menu(mut a: App, mut g: Grid, area: Rect) {
+    let t = a.theme
+    let labels: Vec<(str, str)> = []
+    let w: u64 = 0
+    for x in a.popup.actions {
+        let l = a.action_label(x)
+        let k = a.keymap.hint(x)
+        w = std.num.max(w, width(l) + width(k) + 6)
+        labels.push((l, k))
+    }
+    let h = labels.len() + 2
+    let r = centered(area, w, h)
+    if a.popup.x > 0 || a.popup.y > 0 {
+        r.x = std.num.min(a.popup.x, less(area.right(), w))
+        r.y = std.num.min(a.popup.y, less(area.bottom(), h))
+    }
+    let title = "Actions"
+    if a.selected() is .Some(i) { title = a.m.procs.list[i].name() }
+    let inner = a.window(mut g, r, truncate(title, less(w, 4)))
+    for i in 0..std.num.min(labels.len(), inner.h) {
+        let line = inner.row(i)
+        let s = a.list_row(mut g, line, i)
+        let danger = a.popup.actions[i] is .Kill | .Signal
+        let p = pen(line)
+        p.put(mut g, " ${labels[i].0}", if danger { s.patch(t.bad()) } else { s })
+        p.space(mut g, less(inner.w, width(labels[i].0) + width(labels[i].1) + 2), s)
+        p.put(mut g, "${labels[i].1} ", s.patch(t.faint()))
+    }
+}
+
+priv fn App.draw_palette(mut a: App, mut g: Grid, area: Rect) {
+    let t = a.theme
+    let rows = a.palette_rows()
+    let r = centered(area, 64, std.num.clamp(rows.len() + 4, 6, 18))
+    r.y = std.num.min(area.y + area.h / 6, area.bottom() - r.h)
+    let inner = a.window(mut g, r, "Command palette")
+    if inner.h < 3 || inner.w < 3 { return }
+    let _ = g.text(inner.x, inner.y, inner.right(), "❯ ", t.accented())
+    a.popup.input.draw(mut g, Rect { x: inner.x + 2, y: inner.y, w: inner.w - 2, h: 1 }, t, true)
+    g.fill_text(inner.x, inner.y + 1, inner.right(), LINE_H, inner.w, t.edge())
+    let list = inner.below(2)
+    if rows.is_empty() { let _ = g.text(list.x, list.y, list.right(), " no matching commands", t.faint()) }
+    let start = list_start(a.popup.sel, list.h)
+    for i in start..std.num.min(start + list.h, rows.len()) {
+        let line = list.row(i - start)
+        let s = if i == a.popup.sel { t.picked() } else { t.text() }
+        let keys = a.keymap.labels(rows[i])
+        let label = truncate(a.action_label(rows[i]), less(line.w, width(keys) + 3))
+        let p = pen(line)
+        p.put(mut g, " $label", s)
+        p.space(mut g, less(line.w, width(label) + width(keys) + 2), s)
+        p.put(mut g, "$keys ", s.patch(t.faint()))
+        a.area(line, .PaletteRow(i))
+    }
+}
+
+priv fn App.draw_confirm(mut a: App, mut g: Grid, area: Rect) {
+    let t = a.theme
+    let message = a.popup.message.clone()
+    let title = a.popup.title.clone()
+    let n = width(message)
+    let w = std.num.clamp(n + 6, 36, 70)
+    let inner = a.window(mut g, centered(area, w, n / (w - 4) + 6), "$title?").pad_x(1)
+    if inner.h < 3 { return }
+    let lines = wrap(message, inner.w)
+    for i in 0..std.num.min(lines.len(), inner.h - 2) { let _ = g.text(inner.x, inner.y + i, inner.right(), lines[i], t.text()) }
+    let yes = "  $title  "
+    let no = "  Cancel  "
+    let line = inner.row(inner.h - 1)
+    let x = line.x + less(line.w, width(yes) + width(no) + 2) / 2
+    for i in 0..2 {
+        let chosen = a.popup.yes == (i == 0)
+        let label = if i == 0 { yes.clone() } else { no.clone() }
+        let s = if !chosen { t.faint().with(REVERSE) } else if t.mono { Style { attr: REVERSE } } else { Style { fg: BLACK, bg: t.accent, attr: BOLD } }
+        let r = Rect { x, y: line.y, w: width(label), h: 1 }
+        let _ = g.text(x, line.y, line.right(), label, s)
+        a.area(r, .Answer(i == 0))
+        x += r.w + 2
+    }
+}
+
+/// What a signal will do to a process, going by its signal masks.
+priv fn reaction_text(t: Theme, m: Masks, num: i32, usual: Effect) -> (str, Style) {
+    match m.reaction(num) {
+        .Handles => ("handles it", t.good()),
+        .Ignores => ("ignores it", t.warning()),
+        .Blocks => ("blocked", t.warning()),
+        .Default => (usual.word(), t.faint()),
+    }
+}
+
+/// On the left, as in htop, so that the processes stay in view. For a single process it also says how
+/// that one will react.
+priv fn App.draw_signals(mut a: App, mut g: Grid, area: Rect) {
+    let t = a.theme
+    let masks = a.popup.masks
+    let nw: u64 = 0
+    let dw: u64 = 0
+    let rw: u64 = if masks.known { 13 } else { 0 }
+    for s in SIGNALS {
+        nw = std.num.max(nw, width(s.1))
+        dw = std.num.max(dw, width(s.2))
+        if masks.known { rw = std.num.max(rw, width(reaction_text(t, masks, s.0, s.3).0) + 1) }
+    }
+    if masks.known && rw < 14 { rw = 14 }
+    let w = std.num.max(std.num.min(nw + dw + rw + 9, area.w * 3 / 4), std.num.min(40, area.w))
+    let r = Rect { x: area.x, y: area.y + 1, w, h: less(area.h, 2) }
+    let who = a.describe(a.popup.pids)
+    let title = if a.popup.typed.is_empty() { "Signal → $who" } else { "Signal ${a.popup.typed}_ → $who" }
+    let inner = a.window(mut g, r, truncate(title, w - 4))
+    if inner.h < 4 { return }
+    let p = pen(inner.row(0))
+    p.put(mut g, "  # ${pad_end("Signal", nw)}  Meaning", t.faint())
+    if masks.known {
+        p.space(mut g, std.num.max(less(inner.w, nw + 13 + rw), 1), t.faint())
+        p.put(mut g, pad_end("This process", rw), t.faint())
+    }
+    let _ = g.text(inner.x, inner.bottom() - 1, inner.right(), truncate(" 0-9 pick by number · Enter send · Esc cancel", inner.w), t.faint())
+    let list = Rect { y: inner.y + 1, h: inner.h - 3, ..inner }
+    let start = list_start(a.popup.sel, list.h)
+    for i in start..std.num.min(start + list.h, SIGNALS.len()) {
+        let line = list.row(i - start)
+        let s = a.list_row(mut g, line, i)
+        let x = SIGNALS[i]
+        let deadly = x.0 == SIGKILL || x.0 == ESCALATE
+        let q = pen(line)
+        q.put(mut g, " ${pad_start(if x.0 == ESCALATE { "" } else { "${x.0}" }, 2)} ", s.patch(t.faint()))
+        q.put(mut g, "${pad_end(x.1, nw)}  ", if deadly { s.patch(t.bad()) } else { s })
+        let what = truncate(x.2, less(inner.w, nw + rw + 7))
+        q.put(mut g, what, s)
+        if masks.known {
+            let (text, style) = reaction_text(t, masks, x.0, x.3)
+            q.space(mut g, less(inner.w, nw + 6 + width(what) + rw), s)
+            q.put(mut g, pad_end(text, rw), s.patch(style))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- help
+
+enum HelpKind { Section, Key, Text }
+
+struct HelpRow {
+    kind: HelpKind
+    key: str = ""
+    text: str
+    /// What it's called in the config.
+    name: str = ""
+}
+
+priv fn help_section(name: str) -> HelpRow { HelpRow { kind: .Section, text: name.clone() } }
+priv fn help_text(text: str) -> HelpRow { HelpRow { kind: .Text, text: text.clone() } }
+
+priv fn App.help_rows(a: App) -> Vec<HelpRow> {
+    let v: Vec<HelpRow> = []
+    for section in ["General", "Finding", "View", "Process"] {
+        v.push(help_section(section))
+        for x in ACTIONS {
+            if x.0.section() == section { v.push(HelpRow { kind: .Key, key: a.keymap.labels(x.0), text: x.0.about(), name: x.0.name() }) }
+        }
+    }
+    v.push(help_section("Mouse"))
+    v.push(help_text("Click a row to select it, double-click for details, right-click for actions."))
+    v.push(help_text("Click a column header to sort by it (again to reverse) and see what it means."))
+    v.push(help_text("Click a graph to jump to its tab. The wheel scrolls."))
+    v.push(help_section("Columns"))
+    for c in COLUMNS { v.push(HelpRow { kind: .Key, key: c.0.title(), text: c.0.about(), name: c.0.key() }) }
+    v.push(help_section("Process states"))
+    for c in b"RSDZTI" { v.push(HelpRow { kind: .Key, key: state_word(c), text: state_explained(c) }) }
+    v.push(help_section("Colours"))
+    v.push(help_text("Green rows just started, red rows just exited, yellow rows are tagged."))
+    v.push(help_text("Program names: bold blue = yours, red = its binary was updated on disk (restart it)."))
+    v.push(help_text("Sizes: the unit's colour tells the scale at a glance: K grey, M blue, G yellow."))
+    v.push(help_text("Nice: red = higher priority than normal, blue = lower."))
+    v.push(help_section("Config"))
+    v.push(help_text(a.cfg_path))
+    v.push(help_text("Rebind keys under [keys] using the names shown on the right."))
+    v
+}
+
+priv fn App.draw_help(mut a: App, mut g: Grid, area: Rect) {
+    let t = a.theme
+    let rows = a.help_rows()
+    let key_w: u64 = 0
+    let name_w: u64 = 0
+    let longest: u64 = 0
+    // The descriptions of each section are only as wide as its longest one.
+    let widths: Vec<u64> = Vec.filled(rows.len(), 0)
+    let head: u64 = 0
+    for i in 0..rows.len() {
+        if rows[i].kind is .Section { head = i }
+        if !(rows[i].kind is .Key) { continue }
+        key_w = std.num.max(key_w, width(rows[i].key))
+        name_w = std.num.max(name_w, width(rows[i].name))
+        longest = std.num.max(longest, width(rows[i].text))
+        widths[head] = std.num.max(widths[head], width(rows[i].text))
+    }
+    key_w = std.num.min(key_w, 18)
+    name_w = std.num.min(name_w, 20)
+    let room = less(area.w, 10)
+    // The names go first when there's no room for them.
+    let names = room >= key_w + name_w + 36
+    let used = key_w + 3 + (if names { name_w + 3 } else { 0 })
+    let desc_w = std.num.max(std.num.min(std.num.min(longest, 60), less(room, used)), 10)
+    let title = "nattop · help"
+    let r = centered(area, std.num.max(used + desc_w + 6, width(title) + 8), std.num.max(less(area.h, 2), 10))
+    let inner = a.window(mut g, r, title)
+    let body = Rect { x: inner.x + 2, y: inner.y + 1, w: less(inner.w, 4), h: less(inner.h, 2) }
+    let lines: Vec<Vec<Span>> = []
+    let w: u64 = 0
+    for i in 0..rows.len() {
+        match rows[i].kind {
+            .Section => {
+                w = std.num.min(widths[i], desc_w)
+                if i > 0 { lines.push([]) }
+                let rule = std.text.repeat("─", less(body.w, width(rows[i].text) + 1))
+                lines.push([span("${rows[i].text} ", t.accented()), span(rule, t.edge())])
+            },
+            .Key => {
+                let parts = wrap(rows[i].text, w)
+                for k in 0..parts.len() {
+                    let key = if k == 0 { truncate(rows[i].key, key_w) } else { "" }
+                    let l: Vec<Span> = [span(" ${pad_end(key, key_w)}  ", t.accented()), span(pad_end(parts[k], w), t.text())]
+                    if names && k == 0 { l.push(span("   ${truncate(rows[i].name, name_w)}", t.faint())) }
+                    lines.push(move l)
+                }
+            },
+            .Text => {
+                for part in wrap(rows[i].text, less(body.w, 1)) { lines.push([span(" $part", t.faint())]) }
+            },
+        }
+    }
+    a.popup.max = less(lines.len(), body.h)
+    a.popup.scroll = std.num.min(a.popup.scroll, a.popup.max)
+    g.lines(body, lines, a.popup.scroll)
+    let pos = if a.popup.max == 0 { "" } else { "${a.popup.scroll * 100 / a.popup.max}% · " }
+    draw_foot(mut g, r, t, " ${pos}j/k scroll · Esc close ")
+}
+
+/// Text on the right of a popup's lower border.
+priv fn draw_foot(mut g: Grid, r: Rect, t: Theme, text: str) {
+    let _ = g.text(less(r.right(), width(text) + 2), r.bottom() - 1, r.right(), text, t.faint())
+}
+
+// ---------------------------------------------------------------- details
+
+priv fn App.draw_details(mut a: App, mut g: Grid, area: Rect) needs { C } {
+    let t = a.theme
+    let pid = a.popup.pids[0]
+    let r = centered(area, std.num.min(less(area.w, 6), 130), less(area.h, 2))
+    let name = "exited"
+    if a.m.procs.slot(pid) is .Some(i) { name = a.m.procs.list[i].name() }
+    let inner = a.window(mut g, r, "$name · PID $pid")
+    if inner.h < 4 { return }
+    let x = inner.x + 1
+    for i in 0..DETAIL_TABS.len() {
+        let label = " ${i + 1} ${DETAIL_TABS[i]} "
+        let line = Rect { x, y: inner.y, w: width(label), h: 1 }
+        if line.right() > inner.right() { break }
+        let _ = g.text(x, line.y, line.right(), label, if i == a.popup.sel { t.accented().with(UNDERLINE) } else { t.faint() })
+        a.area(line, .DetailsTab(i))
+        x += line.w + 1
+    }
+    let body = Rect { y: inner.y + 2, h: inner.h - 3, ..inner }.pad_x(1)
+    let lines = if a.popup.sel == 0 { a.overview(pid, body.w) } else { a.details_lines() }
+    a.popup.max = less(lines.len(), body.h)
+    a.popup.scroll = std.num.min(a.popup.scroll, a.popup.max)
+    g.lines(body, lines, a.popup.scroll)
+    draw_foot(mut g, r, t, " ←/→ tabs · j/k scroll · x signal · r reload · Esc close ")
+}
+
+/// The lists behind the other tabs of the details.
+priv fn App.details_lines(a: App) -> Vec<Vec<Span>> {
+    let t = a.theme
+    let v: Vec<Vec<Span>> = []
+    let what = ""
+    match a.popup.sel {
+        1 => {
+            what = "environment"
+            for e in a.popup.details.env {
+                let at = std.bytes.find_byte(std.bytes.of_str(e), 0, e.len(), '=')
+                let value = if at < e.len() { e[at + 1..].clone() } else { "" }
+                v.push([span(e[..at].clone(), t.accented()), span("=", t.faint()), span(value, t.text())])
+            }
+        },
+        2 => {
+            what = "open files"
+            for f in a.popup.details.files {
+                v.push([span("${pad_start("${f.0}", 5)}  ", t.faint()), span(f.1.clone(), if f.1.starts_with("/") { t.text() } else { t.faint() })])
+            }
+        },
+        3 => {
+            what = "memory map"
+            for m in a.popup.details.maps {
+                let (n, unit) = size_parts(m.1)
+                let u = unit_text(unit)
+                v.push([
+                    span(std.text.repeat(" ", 1 + less(7, n.len() + u.len())), Style {}),
+                    span(n, t.text()),
+                    span(u, unit_style(t, unit)),
+                    span("  ${m.0}", if m.0.starts_with("/") { t.text() } else { t.faint() }),
+                ])
+            }
+        },
+        _ => {
+            what = "limits"
+            for l in a.popup.details.limits { v.push([span(l.clone(), t.text())]) }
+        },
+    }
+    if v.is_empty() { v.push([span("No $what to show (the process may belong to another user; run as root to see it).", t.faint())]) }
+    v
+}
+
+priv fn row(t: Theme, key: str, move value: str, move remark: str) -> Vec<Span> {
+    [span(pad_end(key, 14), t.faint()), span(value, t.text()), span(remark, t.faint())]
+}
+
+priv fn App.overview(a: App, pid: i32, w: u64) -> Vec<Vec<Span>> needs { C } {
+    let t = a.theme
+    let v: Vec<Vec<Span>> = []
+    let .Some(slot) = a.m.procs.slot(pid) else {
+        v.push([span("This process has exited.", t.warning())])
+        return v
+    }
+    let .Some(p) = a.m.procs.list.get_view(slot) else { return v }
+    let state = state_style(t, p.state)
+    if p.state is 'S' | 'I' | 't' { state = t.text() }
+    v.push([span(pad_end("State", 14), t.faint()), span(state_word(p.state), state), span(": ${state_explained(p.state)}", t.faint())])
+    // A long command line goes on below instead of being cut off.
+    let room = std.num.max(less(w, 14), 20)
+    let part = ""
+    let n: u64 = 0
+    let label = "Command"
+    for c in p.command_line().chars() {
+        if n == room {
+            v.push(row(t, label, part.clone(), ""))
+            label = ""
+            part = ""
+            n = 0
+        }
+        let _ = std.text.push_scalar(mut part, c)
+        n += 1
+    }
+    if n > 0 { v.push(row(t, label, part.clone(), "")) }
+    let d = a.popup.details.clone()
+    v.push(row(t, "Executable", d.exe.clone(), ""))
+    v.push(row(t, "Working dir", d.cwd.clone(), ""))
+    v.push(row(t, "User", "${p.user} (uid ${p.uid})", ""))
+    let chain: Vec<str> = ["${p.name()} (${p.pid})"]
+    let parent = p.ppid
+    while parent > 0 && chain.len() < 12 {
+        let .Some(i) = a.m.procs.slot(parent) else { break }
+        chain.push("${a.m.procs.list[i].name()} ($parent)")
+        if a.m.procs.list[i].ppid == parent { break }
+        parent = a.m.procs.list[i].ppid
+    }
+    chain.reverse()
+    v.push(row(t, "Started by", std.text.join(chain, " → "), ""))
+    let started = a.started(p)
+    v.push(row(t, "Started", "${datetime(started)}  (${duration(std.num.max(wall() - started, 0).to_u64())} ago)", ""))
+    v.push([])
+    let time = cpu_time(p.ticks.to_f64() / a.m.procs.tck)
+    v.push(row(t, "CPU", "${pct(a.cpu_pct(p))}% now", "  ·  $time total  ·  ${p.threads} threads  ·  last on core ${p.last_cpu}"))
+    v.push(row(t, "Scheduling", "nice ${p.nice}  ·  priority ${p.priority}", if d.sched.is_empty() { "" } else { "  ·  ${d.sched}" }))
+    let mem: Vec<Span> = [span(pad_end("Memory", 14), t.faint())]
+    push_size_spans(mut mem, t, p.rss)
+    mem.push(span(" resident  ·  ", t.faint()))
+    push_size_spans(mut mem, t, p.shared)
+    mem.push(span(" shared  ·  ", t.faint()))
+    push_size_spans(mut mem, t, p.virt)
+    mem.push(span(" virtual  ·  ${d.get("VmSwap") ?? "0 kB"} swapped", t.faint()))
+    v.push(move mem)
+    if p.has_io {
+        let remark = "  ·  now ${rate(p.io_read)} / ${rate(p.io_write)}"
+        if p.ioprio is .Some(io) { remark.push("  ·  priority ${io.label()}") }
+        v.push(row(t, "Disk I/O", "${size(p.read_total)} read, ${size(p.write_total)} written", remark))
+    }
+    if p.gpu_pct is .Some(gpu) {
+        if p.gpu_mem > 0 { v.push(row(t, "GPU", "${pct(gpu)}% busiest engine, ${size(p.gpu_mem)} memory", "")) }
+    }
+    if d.get("voluntary_ctxt_switches") is .Some(waited) {
+        v.push(row(t, "Switches", "$waited waited, ${d.get("nonvoluntary_ctxt_switches") ?? "0"} preempted", "  (context switches since start)"))
+    }
+    if !d.cgroup.is_empty() { v.push(row(t, "Cgroup", d.cgroup.clone(), "")) }
+    if p.exe_deleted {
+        v.push([])
+        v.push([span("Its program file was replaced on disk (usually an upgrade). Restart it to run the new version.", t.warning())])
+    }
+    for e in d.errors { v.push([span("Can't read $e", t.faint())]) }
+    v
+}

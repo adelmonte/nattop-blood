@@ -1,0 +1,200 @@
+/// The terminal: raw mode on the way in, everything as it was on the way out, and what changed on
+/// screen in between.
+namespace nattop
+
+pub struct Terminal {
+    /// The mode it was in before.
+    mode: [u32; 15] = [0; 15]
+    signals: i32 = -1
+    shown: Grid
+    drawn: Grid
+    cursor: Option<(u64, u64)> = .None
+    /// Typed but not decoded yet.
+    typed: Vec<u8>
+    pub out: std.bytes.Bytes
+    pub closed: bool = false
+    guard: Guard
+}
+
+/// A second process that gives the terminal back when this one dies without doing so itself. A crash
+/// runs no cleanup, and neither does SIGKILL.
+@derive(Copy)
+pub struct Guard {
+    pid: i32 = -1
+    /// Where errors went before they were sent through the guard.
+    errors: i32 = -1
+}
+
+const LEAVE: str = "\u{1b}[?1006l\u{1b}[?1002l\u{1b}[?1000l\u{1b}[?2004l\u{1b}[?1049l\u{1b}[?25h"
+/// Says that all is well.
+const DONE: u8 = 4
+
+/// Blocks the signals that would end or stop this process, and returns them.
+priv fn block_signals() -> [u64; 16] needs { C } {
+    let set: [u64; 16] = [0; 16]
+    let _ = C.sigemptyset(mut set)
+    // 22 comes from changing the terminal's mode in the background.
+    let wanted: [i32; 5] = [1, 2, 15, 22, SIGWINCH]
+    for s in wanted { let _ = C.sigaddset(mut set, s) }
+    let _ = C.pthread_sigmask(0, set, 0)
+    set
+}
+
+/// Starts the guard. This has to come first, while there's little to share with it.
+pub fn Guard.start() -> Guard needs { C } fails { std.os.Errno } {
+    let mode: [u32; 15] = [0; 15]
+    let _ = C.tcgetattr(0, mut mode)?
+    let _ = block_signals()
+    let ends: [i32; 2] = [0; 2]
+    let _ = C.pipe2(mut ends, 0x80000)?
+    let pid = C.fork()?
+    if pid == 0 {
+        close_fd(ends[1])
+        watch(ends[0], mode)
+        C.quit(0)
+    }
+    close_fd(ends[0])
+    // What a crash has to say goes to the guard, because the screen it'd be written on goes away.
+    let errors = C.openat(AT_FDCWD, c_string("/proc/self/fd/2"), 0x80001, 0) catch { std.os.Errno { .. } => -1 }
+    let _ = C.dup2(ends[1], 2)?
+    close_fd(ends[1])
+    Guard { pid, errors }
+}
+
+/// Waits for the other end to close, and cleans up unless it said that it had done so.
+priv fn watch(from: i32, mode: [u32; 15]) needs { C } {
+    let said: Vec<u8> = []
+    let part: [u8; 512] = [0; 512]
+    loop {
+        let n = C.read(from, mut part) catch { std.os.Errno { .. } => 0 }
+        if n <= 0 { break }
+        if said.len() < 16384 { said.push_bytes(part[0..n.to_u64()]) }
+    }
+    if !said.is_empty() && said[said.len() - 1] == DONE { return }
+    let _ = write_all(1, std.bytes.of_str(LEAVE))
+    let _ = try C.tcsetattr(0, 0, mode)
+    let _ = write_all(2, said)
+}
+
+priv fn Guard.stop(g: Guard) needs { C } {
+    let _ = write_all(2, [DONE])
+    if g.errors >= 0 { let _ = try C.dup2(g.errors, 2) } else { close_fd(2) }
+    let _ = try C.waitpid(g.pid, 0, 0)
+}
+
+const TIOCGWINSZ: u64 = 0x5413
+const SIGWINCH: i32 = 28
+
+/// The mode for programs that want every key: no echo, no line editing, no signals from keys.
+priv fn raw(old: [u32; 15]) -> [u32; 15] {
+    let m = old
+    m[0] &= ~0x5eb
+    m[1] &= ~1
+    m[2] = (m[2] & ~0x130) | 0x30
+    m[3] &= ~0x804b
+    // Reads return as soon as there's a byte.
+    m[5] = (m[5] & 0xffff) | (1 << 24)
+    m
+}
+
+pub fn Terminal.open(guard: Guard, mouse: bool) -> Terminal needs { C } fails { std.os.Errno } {
+    let mode: [u32; 15] = [0; 15]
+    let _ = C.tcgetattr(0, mut mode)?
+    // Being asked to leave has to give the terminal back as well.
+    let set = block_signals()
+    let signals = C.signalfd(-1, set, 0x80800)?
+    let _ = C.tcsetattr(0, 0, raw(mode))?
+    let t = Terminal { mode, signals, guard, shown: Grid.new(0, 0), drawn: Grid.new(0, 0), typed: [], out: std.bytes.Bytes.new() }
+    t.out.push_str("\u{1b}[?1049h\u{1b}[?2004h\u{1b}[?25l\u{1b}[2J")
+    // Clicks and the wheel, but not every cell that the pointer crosses.
+    if mouse { t.out.push_str("\u{1b}[?1000h\u{1b}[?1002h\u{1b}[?1006h") }
+    t.flush()
+    t
+}
+
+pub fn Terminal.close(mut t: Terminal) needs { C } {
+    t.out.push_str(LEAVE)
+    t.flush()
+    let _ = try C.tcsetattr(0, 1, t.mode)
+    t.guard.stop()
+}
+
+priv fn Terminal.flush(mut t: Terminal) needs { C } {
+    if !t.out.is_empty() && !write_all(1, t.out.view_of()) { t.closed = true }
+    t.out.clear()
+}
+
+/// Asks how big the window is, and starts over with an empty screen when that changed.
+pub fn Terminal.resize(mut t: Terminal, mut p: Pixels) needs { C } {
+    let size: [u16; 4] = [0; 4]
+    let _ = try C.ioctl_size(1, TIOCGWINSZ, mut size)
+    let w = if size[1] == 0 { 80 } else { size[1].to_u64() }
+    let h = if size[0] == 0 { 24 } else { size[0].to_u64() }
+    p.resize(size[2].to_u64() / w, size[3].to_u64() / h)
+    t.shown = Grid.new(w, h)
+    t.drawn = Grid.new(w, h)
+    t.out.push_str("\u{1b}[0m\u{1b}[2J")
+}
+
+pub fn Terminal.draw(mut t: Terminal, mut a: App) needs { C } {
+    a.draw(mut t.drawn)
+    let pictures = std.bytes.Bytes.new()
+    a.pixels.finish(mut t.drawn, mut pictures)
+    if t.cursor is .Some(_) { t.out.push_str("\u{1b}[?25l") }
+    push_changes(mut t.out, t.shown, t.drawn)
+    t.out.push_bytes(pictures.view_of())
+    t.out.push_bytes(a.out.view_of())
+    a.out.clear()
+    t.cursor = t.drawn.cursor
+    if t.cursor is .Some(c) {
+        push_goto(mut t.out, c.0, c.1)
+        t.out.push_str("\u{1b}[?25h")
+    }
+    std.mem.swap(mut t.shown, mut t.drawn)
+    t.flush()
+}
+
+/// Waits until `until` for something to happen, and returns what was typed.
+pub fn Terminal.wait(mut t: Terminal, mut p: Pixels, until: u64, mut dirty: bool) -> Vec<Input> needs { C } {
+    let events: Vec<Input> = []
+    // Rounded up, so as not to wake up just before it's time.
+    let ms: i32 = if until == std.u64.MAX { -1 } else { std.num.min((less(until, now()) + MILLI - 1) / MILLI, 3_600_000).to_i32() }
+    // Part of a key is only that if the rest follows at once.
+    if !t.typed.is_empty() { ms = 50 }
+    let fds: [i32; 4] = [0, 1, t.signals, 1]
+    let n = C.poll(mut fds, 2, ms) catch { std.os.Errno { .. } => 0 }
+    if n <= 0 {
+        if !t.typed.is_empty() {
+            t.typed.clear()
+            events.push(.Press(Key { code: K_ESC }))
+        }
+        return events
+    }
+    if fds[3] >> 16 != 0 {
+        let info: [u8; 128] = [0; 128]
+        while (C.read(t.signals, mut info) catch { std.os.Errno { .. } => 0 }) > 0 {
+            if info[0].to_i32() != SIGWINCH {
+                t.closed = true
+                continue
+            }
+            t.resize(mut p)
+            dirty = true
+        }
+    }
+    if fds[1] >> 16 != 0 {
+        let part: [u8; 4096] = [0; 4096]
+        let len = C.read(0, mut part) catch { std.os.Errno { code } => if code == std.os.EINTR || code == std.os.EAGAIN { -1 } else { 0 } }
+        if len == 0 { t.closed = true }
+        if len > 0 { t.typed.push_bytes(part[0..len.to_u64()]) }
+        let used = decode_input(t.typed, mut events)
+        t.typed = t.typed.slice(used, t.typed.len())
+    }
+    events
+}
+
+test "raw mode" {
+    let old: [u32; 15] = [0x4500, 5, 0xbf, 0x8a3b, 0, 0x01000403, 0, 0, 0, 0, 0, 0, 0, 15, 15]
+    let m = raw(old)
+    assert m[0] & 0x500 == 0 && m[1] == 4 && m[3] & 0x804b == 0
+    assert m[5] == 0x01000403
+}
