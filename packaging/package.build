@@ -1,7 +1,7 @@
 # Maintainer: adelmonte
 pkgname=nattop-blood
-pkgver=0.1.0
-pkgrel=2
+pkgver=0.1.1
+pkgrel=1
 pkgdesc='Process and system monitor for the terminal, in Blood'
 arch=('x86_64')
 url='https://github.com/adelmonte/nattop-blood'
