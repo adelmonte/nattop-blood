@@ -115,6 +115,7 @@ pub fn Series.max(s: Series, n: u64) -> f64 {
 pub struct History {
     pub cpu: Series
     pub mem: Series
+    pub shared: Series
     pub swap: Series
     pub rx: Series
     pub tx: Series
@@ -127,6 +128,7 @@ pub fn History.new() -> History {
     History {
         cpu: Series.new(),
         mem: Series.new(),
+        shared: Series.new(),
         swap: Series.new(),
         rx: Series.new(),
         tx: Series.new(),
@@ -139,6 +141,7 @@ pub fn History.new() -> History {
 pub fn History.add(mut h: History, m: Machine) {
     h.cpu.add(m.cpu.total)
     h.mem.add(m.mem.used_pct())
+    h.shared.add(m.mem.shared_pct())
     h.swap.add(m.mem.swap_pct())
     h.rx.add(m.net.rx())
     h.tx.add(m.net.tx())

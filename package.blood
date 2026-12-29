@@ -1,7 +1,7 @@
 /// `nattop`: a modern, readable process and system monitor.
 Package {
     name: "nattop"
-    version: "0.1.0"
+    version: "0.1.1"
     src: "src"
     entry: "nattop.main"
     ffi: Ffi {

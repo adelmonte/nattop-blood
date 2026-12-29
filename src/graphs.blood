@@ -80,9 +80,17 @@ priv fn App.cpu_graph(mut a: App, mut g: Grid, r: Rect) {
 priv fn App.mem_graph(mut a: App, mut g: Grid, r: Rect) {
     let t = a.theme
     let m = a.m.mem
-    let parts: Vec<Span> = [span("${size(m.used)} / ${size(m.total)}", reading(t, m.used_pct()))]
+    let used = "${size(m.used)} / ${size(m.total)}"
+    let shared = " · shared ${size(m.shared)}"
+    // In a narrow panel the total goes first, then the word, then the whole reading.
+    if width(used) + width(shared) + 11 > r.w { used = size(m.used) }
+    if width(used) + width(shared) + 11 > r.w { shared = " · ${size(m.shared)}" }
+    if width(used) + width(shared) + 11 > r.w { shared = "" }
+    let parts: Vec<Span> = [span(used, reading(t, m.used_pct()))]
     let lines: Vec<(Vec<f64>, u32)> = [(a.hist.mem.scaled(r.w * 2, 100.0), t.warn)]
-    // Swap gets a line of its own, and this reading is its key.
+    // Shared memory and swap get lines of their own, and these readings are their keys.
+    parts.push(span(shared, t.style(t.info)))
+    lines.push((a.hist.shared.scaled(r.w * 2, 100.0), t.info))
     if m.swap_total > 0 {
         parts.push(span(" · swap ${size(m.swap_used)}", t.bad()))
         lines.push((a.hist.swap.scaled(r.w * 2, 100.0), t.error))

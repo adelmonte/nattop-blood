@@ -141,6 +141,7 @@ pub struct Mem {
 
 pub fn percent_of(part: u64, total: u64) -> f64 { if total == 0 { 0.0 } else { part.to_f64() * 100.0 / total.to_f64() } }
 pub fn Mem.used_pct(m: Mem) -> f64 { percent_of(m.used, m.total) }
+pub fn Mem.shared_pct(m: Mem) -> f64 { percent_of(m.shared, m.total) }
 pub fn Mem.swap_pct(m: Mem) -> f64 { percent_of(m.swap_used, m.swap_total) }
 
 pub fn parse_mem(b: [u8]) -> Mem {
