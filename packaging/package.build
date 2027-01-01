@@ -12,7 +12,7 @@ optdepends=('hwdata: GPU model names')
 # The repository is private, so the source is a local tarball made with
 #   git archive --prefix=nattop-blood-$pkgver/ -o packaging/nattop-blood-$pkgver.tar.gz v$pkgver
 source=("$pkgname-$pkgver.tar.gz")
-sha256sums=('77aac8e2b67c7994ecc7be497b4f0cf2bda6007f41611f4de572cb3b5c96808b')
+sha256sums=('d4d8cf289868ed0cc2cdaa7603ed678f4f699b5e90b7501325caf782f09d8a84')
 options=('!lto')
 
 build() {
