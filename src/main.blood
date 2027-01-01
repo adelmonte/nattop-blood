@@ -1,7 +1,7 @@
 /// `nattop`: a modern, readable process and system monitor.
 namespace nattop
 
-const VERSION: str = "0.1.1"
+const VERSION: str = "0.1.2"
 
 const HELP: str = """
 A modern, readable process and system monitor
