@@ -44,7 +44,7 @@ pub fn Config.new() -> Config {
         tables: [
             TableConfig {
                 section: "processes",
-                columns: ["cpu_time", "pid", "state", "nice", "priority", "memory", "user", "cpu", "mem", "command"],
+                columns: ["cpu_time", "pid", "state", "nice", "priority", "memory", "gpu_mem", "user", "cpu", "mem", "command"],
                 sort: "cpu",
             },
             TableConfig {

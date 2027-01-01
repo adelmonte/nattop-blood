@@ -14,6 +14,7 @@ pub enum Col {
     Cpu
     MemPct
     Memory
+    Resident
     Virtual
     Shared
     CpuTime
@@ -32,7 +33,7 @@ pub enum Col {
 }
 
 /// Column, config name, title, width, meaning, and whether the biggest come first.
-pub const COLUMNS: [(Col, str, str, u64, str, bool); 25] = [
+pub const COLUMNS: [(Col, str, str, u64, str, bool); 26] = [
     (.Pid, "pid", "PID", 7,
         "Process ID: the number used to identify (and signal) the process", false),
     (.Ppid, "ppid", "Parent", 7,
@@ -50,9 +51,11 @@ pub const COLUMNS: [(Col, str, str, u64, str, bool); 25] = [
     (.Cpu, "cpu", "CPU%", 6,
         "Share of CPU used since the last refresh (see normalize_cpu in config)", true),
     (.MemPct, "mem", "Mem%", 5,
-        "Share of total RAM this process has resident", true),
+        "Share of total RAM this process has to itself", true),
     (.Memory, "memory", "Memory", 7,
-        "Resident memory (RSS): RAM actually in use, including shared libraries", true),
+        "RAM this process has to itself. Ending it frees about this much. htop and top show Resident", true),
+    (.Resident, "resident", "Resident", 9,
+        "Resident memory (RSS): with the files and libraries it shares, which are counted again in every process", true),
     (.Virtual, "virtual", "Virtual", 8,
         "Virtual size: all address space reserved, most of it usually unused", true),
     (.Shared, "shared", "Shared", 7,
@@ -79,8 +82,8 @@ pub const COLUMNS: [(Col, str, str, u64, str, bool); 25] = [
         "Disk scheduling class and level: realtime, normal 0-7 (0 first) or idle (only when the disk is free)", false),
     (.Gpu, "gpu", "GPU%", 5,
         "Busiest GPU engine this process is using", true),
-    (.GpuMem, "gpu_mem", "GPU mem", 8,
-        "GPU memory held by this process", true),
+    (.GpuMem, "gpu_mem", "Graphics", 9,
+        "Memory for windows, images and textures, on top of Memory. What programs share can count in each. Only root sees that of other users", true),
     (.Command, "command", "Command", 0,
         "Program name (highlighted) and its arguments", false),
 ]
@@ -180,8 +183,9 @@ priv fn Col.rank(c: Col, p: Proc) -> f64 {
         .Priority => p.priority.to_f64(),
         .Threads => p.threads.to_f64(),
         .Cpu => p.cpu_pct,
-        .MemPct => p.rss.to_f64(),
-        .Memory => p.rss.to_f64(),
+        .MemPct => p.own().to_f64(),
+        .Memory => p.own().to_f64(),
+        .Resident => p.rss.to_f64(),
         .Virtual => p.virt.to_f64(),
         .Shared => p.shared.to_f64(),
         .CpuTime => p.ticks.to_f64(),

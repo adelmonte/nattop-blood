@@ -468,8 +468,8 @@ priv fn App.overview(a: App, pid: i32, w: u64) -> Vec<Vec<Span>> needs { C } {
     v.push(row(t, "CPU", "${pct(a.cpu_pct(p))}% now", "  ·  $time total  ·  ${p.threads} threads  ·  last on core ${p.last_cpu}"))
     v.push(row(t, "Scheduling", "nice ${p.nice}  ·  priority ${p.priority}", if d.sched.is_empty() { "" } else { "  ·  ${d.sched}" }))
     let mem: Vec<Span> = [span(pad_end("Memory", 14), t.faint())]
-    push_size_spans(mut mem, t, p.rss)
-    mem.push(span(" resident  ·  ", t.faint()))
+    push_size_spans(mut mem, t, p.own())
+    mem.push(span(" its own  ·  ", t.faint()))
     push_size_spans(mut mem, t, p.shared)
     mem.push(span(" shared  ·  ", t.faint()))
     push_size_spans(mut mem, t, p.virt)
@@ -481,7 +481,7 @@ priv fn App.overview(a: App, pid: i32, w: u64) -> Vec<Vec<Span>> needs { C } {
         v.push(row(t, "Disk I/O", "${size(p.read_total)} read, ${size(p.write_total)} written", remark))
     }
     if p.gpu_pct is .Some(gpu) {
-        if p.gpu_mem > 0 { v.push(row(t, "GPU", "${pct(gpu)}% busiest engine, ${size(p.gpu_mem)} memory", "")) }
+        if p.gpu_mem > 0 { v.push(row(t, "GPU", "${pct(gpu)}% busiest engine, ${size(p.gpu_mem)} graphics memory", "")) }
     }
     if d.get("voluntary_ctxt_switches") is .Some(waited) {
         v.push(row(t, "Switches", "$waited waited, ${d.get("nonvoluntary_ctxt_switches") ?? "0"} preempted", "  (context switches since start)"))

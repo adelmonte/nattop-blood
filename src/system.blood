@@ -59,7 +59,7 @@ pub fn Machine.sample(mut m: Machine, w: Wants) needs { C } {
     m.cpu.sample(mut m.buf)
     if m.buf.reload(m.mem_fd) { m.mem = parse_mem(m.buf.bytes()) }
     m.procs.sample(w, m.mem.total, mut m.buf)
-    if w.gpu { m.gpu.find_name(mut m.buf) }
+    if w.gpu_name { m.gpu.find_name(mut m.buf) }
     m.gpu.sample(mut m.procs, w.gpu, mut m.buf, mut m.dir)
     m.disks.sample(mut m.buf, mut m.other)
     m.net.sample(w.net, mut m.buf, mut m.other)

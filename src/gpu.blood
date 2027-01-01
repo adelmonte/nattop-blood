@@ -138,6 +138,8 @@ struct FdInfo {
     known: bool = false
     /// Engine, busy counter, total counter or 0 when busy is in nanoseconds.
     engines: Vec<(str, u64, u64)>
+    /// With what it shares: a window counts as shared in its program and in the compositor, and
+    /// would be missing from both.
     mem: u64 = 0
 }
 
@@ -308,6 +310,9 @@ pub fn Gpu.sample(mut g: Gpu, mut procs: Procs, detail: bool, mut buf: Scratch, 
     for p in mut procs.list {
         p.gpu_pct = if detail && p.kind == .Process && p.change != .Exiting { .Some(0.0) } else { .None }
         p.gpu_mem = 0
+    }
+    if detail {
+        for i in 0..procs.list.len() { if !procs.readable(procs.list[i]) { procs.list[i].gpu_pct = .None } }
     }
     let engines: Vec<Engine> = []
     let i: u64 = 0

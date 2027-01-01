@@ -96,6 +96,9 @@ pub struct Proc {
     changed_at: u64 = 0
 }
 
+/// What it doesn't share: resident memory without files and shared memory.
+pub fn Proc.own(p: Proc) -> u64 { less(p.rss, p.shared) }
+
 pub fn Proc.io_rate(p: Proc) -> Option<f64> { if p.has_io { .Some(p.io_read + p.io_write) } else { .None } }
 
 /// Where the program's name starts and ends in `argv0`.
@@ -168,6 +171,8 @@ pub struct Wants {
     pub io: bool = false
     pub ioprio: bool = false
     pub gpu: bool = false
+    /// The GPU's name, for its tab.
+    pub gpu_name: bool = false
     pub sockets: bool = false
     /// Everything about the network interfaces, not only their traffic.
     pub net: bool = false
@@ -321,6 +326,9 @@ pub fn Procs.new(mut buf: Scratch) -> Procs needs { C } {
         spare: raise_file_limit(),
     }
 }
+
+/// Whether this process's open files may be looked at, which takes the same user or root.
+pub fn Procs.readable(s: Procs, p: Proc) -> bool { p.mine || s.me == 0 }
 
 pub fn Procs.slot(s: Procs, pid: i32) -> Option<u64> { s.slots.get_cloned(pid) }
 
@@ -528,7 +536,7 @@ priv fn Procs.update(mut s: Procs, i: u64, first: bool, w: Wants, mem_total: u64
             s.list[i].rss = next_number(buf.bytes(), mut f) * s.page
             s.list[i].shared = next_number(buf.bytes(), mut f) * s.page
         }
-        s.list[i].mem_pct = if mem_total == 0 { 0.0 } else { s.list[i].rss.to_f64() * 100.0 / mem_total.to_f64() }
+        s.list[i].mem_pct = if mem_total == 0 { 0.0 } else { s.list[i].own().to_f64() * 100.0 / mem_total.to_f64() }
         if w.io || w.pid == pid { s.update_io(i, at, mut buf) } else { s.list[i].io_at = 0 }
     }
     if s.list[i].kind != .Kernel && (w.ioprio || w.pid == pid) { s.list[i].ioprio = read_ioprio(pid) }

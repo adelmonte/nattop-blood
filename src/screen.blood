@@ -215,7 +215,7 @@ test "the processes are on screen" {
     provide { C } {
         let a = demo_app()
         let text = shown(mut a, 160, 40)
-        for x in ["Processes", "CPU time", "State", "Command", "firefox", "sleeping", "load", "Memory", "Network", "/ search"] { assert text.contains(x) }
+        for x in ["Processes", "CPU time", "State", "Command", "firefox", "sleeping", "load", "Memory", "Graphics", "Network", "/ search"] { assert text.contains(x) }
         assert !text.contains("kworker")
     }
 }

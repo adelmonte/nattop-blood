@@ -172,7 +172,8 @@ priv fn App.cell(a: App, p: Proc, c: Col) -> CellText needs { C } {
             if v >= core * 0.9 && v > 1.0 { plain(pct(v), t.warning()) } else { pct_cell(t, .Some(v)) }
         },
         .MemPct => pct_cell(t, .Some(p.mem_pct)),
-        .Memory => size_cell(t, user, p.rss),
+        .Memory => size_cell(t, user, p.own()),
+        .Resident => size_cell(t, user, p.rss),
         .Virtual => size_cell(t, user, p.virt),
         .Shared => size_cell(t, user, p.shared),
         .CpuTime => {

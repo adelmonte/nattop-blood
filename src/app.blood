@@ -328,6 +328,7 @@ priv fn App.wanted(a: App) -> Wants {
         net: a.tab == .Network,
         system: a.tab == .System,
         gpu: a.tab == .Gpu,
+        gpu_name: a.tab == .Gpu,
         io: a.tab == .Disk,
         highlight: a.cfg.highlight,
     }
@@ -355,7 +356,7 @@ priv fn App.sync_wants(mut a: App) needs { C } {
         return
     }
     if (w.kernel && !o.kernel) || (w.threads && !o.threads) || (w.sockets && !o.sockets) || (w.net && !o.net)
-        || (w.system && !o.system) || (w.gpu && !o.gpu) || (w.io && !o.io) || (w.ioprio && !o.ioprio) || (w.pid != 0 && w.pid != o.pid) {
+        || (w.system && !o.system) || (w.gpu && !o.gpu) || (w.gpu_name && !o.gpu_name) || (w.io && !o.io) || (w.ioprio && !o.ioprio) || (w.pid != 0 && w.pid != o.pid) {
         a.sample(true)
     }
 }

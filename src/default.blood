@@ -34,10 +34,10 @@ highlight_mine = true
 
 # Each table: columns in order, sort column, and whether biggest comes first.
 # Column names: pid ppid user state nice priority threads cpu mem memory
-# virtual shared cpu_time started core read write io read_total write_total
+# resident virtual shared cpu_time started core read write io read_total write_total
 # io_wait io_priority gpu gpu_mem command.  Press C in the app to pick them.
 [processes]
-columns = ["cpu_time", "pid", "state", "nice", "priority", "memory", "user", "cpu", "mem", "command"]
+columns = ["cpu_time", "pid", "state", "nice", "priority", "memory", "gpu_mem", "user", "cpu", "mem", "command"]
 sort = "cpu"
 descending = true
 tree = false
